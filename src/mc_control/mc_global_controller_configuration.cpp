@@ -344,7 +344,7 @@ inline void load_config(const std::string & desc,
 
   // FIXME: there should be a way to ignore this user configuration
   fs::path local = conf_or_yaml(user_path / (name + ".conf"));
-  if(fs::exists(local))
+  if((desc != "controller" || default_config("LoadUserControllerConfiguration", true)) && fs::exists(local))
   {
     mc_rtc::log::info("Loading additional {} configuration: {}", desc, local.string());
     c.load(local.string());
