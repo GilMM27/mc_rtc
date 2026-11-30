@@ -7,9 +7,13 @@
 #include <mc_rtc/log/Logger.h>
 #include <tvm/ControlProblem.h>
 
+namespace mc_tvm
+{
+class SSMPFLPositionFunction;
+}
+
 namespace mc_solver
 {
-namespace details { class DistanceFunction; }
 
 /** TVM SSM + PFL speed constraint with a fixed number of region/link pairs.
  *
@@ -62,7 +66,7 @@ private:
   double dt_;
   tvm::VariablePtr slackRoot_;
   tvm::VariablePtr slack_;
-  std::shared_ptr<details::DistanceFunction> function_;
+  std::shared_ptr<mc_tvm::SSMPFLPositionFunction> function_;
   tvm::TaskWithRequirementsPtr task_;
   tvm::TaskWithRequirementsPtr slackBound_;
   tvm::TaskWithRequirementsPtr slackObjective_;

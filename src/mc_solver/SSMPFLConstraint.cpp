@@ -1,5 +1,4 @@
 #include <mc_solver/SSMPFLConstraint.h>
-#include "SSMPFLPositionFunction.h"
 
 #include <mc_solver/ConstraintSetLoader.h>
 #include <mc_solver/TVMQPSolver.h>
@@ -9,8 +8,10 @@
 #include <mc_rtc/gui/Checkbox.h>
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/logging.h>
+#include <mc_tvm/SSMPFLPositionFunction.h>
 
 #include <tvm/Space.h>
+#include <tvm/task_dynamics/abstract/TaskDynamics.h>
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,50 @@
 
 namespace mc_solver
 {
+
+namespace
+{
+using mc_tvm::SSMPFLPositionFunction;
+
+class BudgetDynamics final : public tvm::task_dynamics::abstract::TaskDynamics
+{
+public:
+  explicit BudgetDynamics(std::shared_ptr<SSMPFLPositionFunction> f) : f_(std::move(f)) {}
+  class Impl final : public tvm::task_dynamics::abstract::TaskDynamicsImpl
+  {
+  public:
+    Impl(tvm::FunctionPtr f,
+         tvm::constraint::Type type,
+         const Eigen::VectorXd & rhs,
+         std::shared_ptr<SSMPFLPositionFunction> distance)
+    : TaskDynamicsImpl(tvm::task_dynamics::Order::Two, f, type, rhs), distance_(std::move(distance))
+    {
+      addInputDependency(Update::UpdateValue, *distance_, SSMPFLPositionFunction::Output::Budget);
+    }
+    void updateValue() override
+    {
+      // d_dot + dt*d_ddot >= h - b. With slack root x, dt*x_ddot is slack [m/s].
+      value_ = (distance_->humanSpeed() - distance_->budget() - function().velocity()) / distance_->dt();
+    }
+
+  private:
+    std::shared_ptr<SSMPFLPositionFunction> distance_;
+  };
+
+protected:
+  std::unique_ptr<tvm::task_dynamics::abstract::TaskDynamicsImpl> impl_(tvm::FunctionPtr f,
+                                                                        tvm::constraint::Type type,
+                                                                        const Eigen::VectorXd & rhs) const override
+  {
+    return std::make_unique<Impl>(f, type, rhs, f_);
+  }
+  tvm::task_dynamics::Order order_() const override { return tvm::task_dynamics::Order::Two; }
+
+private:
+  std::shared_ptr<SSMPFLPositionFunction> f_;
+};
+
+} // namespace
 
 SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    std::vector<std::string> links,
@@ -31,7 +76,7 @@ SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
 : weight_(weight), dt_(dt),
   slackRoot_(weight > 0 ? tvm::Space(static_cast<int>(regions.size() * links.size())).createVariable("SSMPFL slack root") : nullptr),
   slack_(slackRoot_ ? tvm::dot(slackRoot_, 2) : nullptr),
-  function_(std::make_shared<details::DistanceFunction>(robot,
+  function_(std::make_shared<SSMPFLPositionFunction>(robot,
                                                      std::move(links),
                                                      dt,
                                                      std::move(regions),
@@ -90,7 +135,7 @@ void SSMPFLConstraint::addToSolverImpl(QPSolver & solver)
   auto & problem = TVMQPSolver::from_solver(solver).problem();
   gui_ = solver.gui();
   logger_ = solver.logger();
-  task_ = problem.add(function_ >= 0., details::BudgetDynamics(function_), {tvm::requirements::PriorityLevel(0)});
+  task_ = problem.add(function_ >= 0., BudgetDynamics(function_), {tvm::requirements::PriorityLevel(0)});
   if(slack_)
   {
     slackBound_ = problem.add(slack_ >= 0., {tvm::requirements::PriorityLevel(0)});
