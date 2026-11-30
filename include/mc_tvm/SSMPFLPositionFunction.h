@@ -1,10 +1,11 @@
 #pragma once
 
-#include <mc_tvm/SSMPFLFunction.h>
 #include <mc_tvm/api.h>
 
+#include <tvm/Variable.h>
 #include <tvm/function/abstract/Function.h>
 
+#include <Eigen/Core>
 #include <RBDyn/FD.h>
 #include <RBDyn/Jacobian.h>
 
@@ -12,6 +13,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace mc_rbdyn
+{
+struct Robot;
+}
 
 namespace mc_tvm
 {
@@ -24,9 +30,36 @@ namespace mc_tvm
 class MC_TVM_DLLAPI SSMPFLPositionFunction final : public tvm::function::abstract::Function
 {
 public:
-  using Measurement = SSMPFLFunction::Measurement;
-  using RegionParameters = SSMPFLFunction::RegionParameters;
-  using RowData = SSMPFLFunction::RowData;
+  struct RegionParameters
+  {
+    double forceMaxN = 0;
+    double stiffnessNPerM = 0;
+    double distanceMarginM = 0;
+  };
+
+  struct Measurement
+  {
+    std::string region;
+    std::string link;
+    std::string robotBody;
+    Eigen::Vector3d robotPointBodyLocal = Eigen::Vector3d::Zero();
+    /** Unit direction from the robot witness toward the human witness. */
+    Eigen::Vector3d normal = Eigen::Vector3d::Zero();
+    Eigen::Vector3d humanVelocity = Eigen::Vector3d::Zero();
+    double distance = 0;
+    Eigen::Vector3d robotPointWorld = Eigen::Vector3d::Zero();
+    Eigen::Vector3d humanPointWorld = Eigen::Vector3d::Zero();
+    bool witnessesValid = false;
+  };
+
+  struct RowData
+  {
+    Eigen::RowVectorXd directionalJacobian;
+    double robotApproach = 0;
+    double jacobianDrift = 0;
+    double robotSpeedBudget = 0;
+    double accelerationBound = 0;
+  };
 
   SET_OUTPUTS(SSMPFLPositionFunction, Budget)
   SET_UPDATES(SSMPFLPositionFunction, Value, Velocity, Jacobian, NormalAcceleration, Budget)

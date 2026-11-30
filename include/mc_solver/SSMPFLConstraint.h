@@ -1,16 +1,11 @@
 #pragma once
 
 #include <mc_solver/ConstraintSet.h>
-#include <mc_tvm/SSMPFLFunction.h>
+#include <mc_tvm/SSMPFLPositionFunction.h>
 
 #include <mc_rtc/gui/StateBuilder.h>
 #include <mc_rtc/log/Logger.h>
 #include <tvm/ControlProblem.h>
-
-namespace mc_tvm
-{
-class SSMPFLPositionFunction;
-}
 
 namespace mc_solver
 {
@@ -26,9 +21,9 @@ namespace mc_solver
  */
 struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 {
-  using RegionParameters = mc_tvm::SSMPFLFunction::RegionParameters;
-  using Measurement = mc_tvm::SSMPFLFunction::Measurement;
-  using RowData = mc_tvm::SSMPFLFunction::RowData;
+  using RegionParameters = mc_tvm::SSMPFLPositionFunction::RegionParameters;
+  using Measurement = mc_tvm::SSMPFLPositionFunction::Measurement;
+  using RowData = mc_tvm::SSMPFLPositionFunction::RowData;
 
   SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                    std::vector<std::string> links,
