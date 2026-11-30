@@ -1,7 +1,7 @@
 #pragma once
 
 #include <mc_solver/ConstraintSet.h>
-#include <mc_tvm/SSMPFLFunction.h>
+#include <mc_tvm/SSMPFLPositionFunction.h>
 
 #include <mc_rtc/gui/StateBuilder.h>
 #include <mc_rtc/log/Logger.h>
@@ -9,7 +9,6 @@
 
 namespace mc_solver
 {
-namespace details { class DistanceFunction; }
 
 /** TVM SSM + PFL speed constraint with a fixed number of region/link pairs.
  *
@@ -22,9 +21,9 @@ namespace details { class DistanceFunction; }
  */
 struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 {
-  using RegionParameters = mc_tvm::SSMPFLFunction::RegionParameters;
-  using Measurement = mc_tvm::SSMPFLFunction::Measurement;
-  using RowData = mc_tvm::SSMPFLFunction::RowData;
+  using RegionParameters = mc_tvm::SSMPFLPositionFunction::RegionParameters;
+  using Measurement = mc_tvm::SSMPFLPositionFunction::Measurement;
+  using RowData = mc_tvm::SSMPFLPositionFunction::RowData;
 
   SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                    std::vector<std::string> links,
@@ -62,7 +61,7 @@ private:
   double dt_;
   tvm::VariablePtr slackRoot_;
   tvm::VariablePtr slack_;
-  std::shared_ptr<details::DistanceFunction> function_;
+  std::shared_ptr<mc_tvm::SSMPFLPositionFunction> function_;
   tvm::TaskWithRequirementsPtr task_;
   tvm::TaskWithRequirementsPtr slackBound_;
   tvm::TaskWithRequirementsPtr slackObjective_;
