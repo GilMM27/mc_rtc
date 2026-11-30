@@ -315,6 +315,7 @@ set(mc_tvm_HDR
     ${mc_tvm_HDR_DIR}/Robot.h
     ${mc_tvm_HDR_DIR}/RobotFrame.h
     ${mc_tvm_HDR_DIR}/SSMPFLFunction.h
+    ${mc_tvm_HDR_DIR}/SSMPFLPositionFunction.h
     ${mc_tvm_HDR_DIR}/TransformFunction.h
     ${mc_tvm_HDR_DIR}/VectorOrientationFunction.h
     ${mc_tvm_HDR_DIR}/TorqueFunction.h
@@ -344,6 +345,7 @@ set(mc_tvm_SRC
     mc_tvm/Robot.cpp
     mc_tvm/RobotFrame.cpp
     mc_tvm/SSMPFLFunction.cpp
+    mc_tvm/SSMPFLPositionFunction.cpp
     mc_tvm/TransformFunction.cpp
     mc_tvm/VectorOrientationFunction.cpp
     mc_tvm/TorqueFunction.cpp
@@ -455,7 +457,6 @@ set(mc_solver_SRC
     mc_solver/KinematicsConstraint.cpp
     mc_solver/QPSolver.cpp
     mc_solver/SSMPFLConstraint.cpp
-    mc_solver/SSMPFLPositionFunction.h
     mc_solver/TasksQPSolver.cpp
     mc_solver/TVMQPSolver.cpp
     mc_solver/Update.cpp
