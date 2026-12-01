@@ -112,9 +112,9 @@ private:
   Eigen::MatrixXd fullJ_, fullJdot_, nextJ_, J_;
   Eigen::VectorXd nextDrift_, drift_, nextBudget_, budget_, nextHuman_, human_;
   Eigen::VectorXd nextDistance_, distance_, publishedBudget_;
-  std::vector<RowData> rowData_;
-  Eigen::MatrixXd rawA_;
-  Eigen::VectorXd rawUpper_;
+  std::vector<RowData> rowData_, nextRows_;
+  Eigen::MatrixXd rawA_, nextRawA_;
+  Eigen::VectorXd rawUpper_, nextRawUpper_;
   bool active_ = false;
 };
 
