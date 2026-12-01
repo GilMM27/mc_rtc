@@ -48,7 +48,11 @@ SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
     }
   }
   rawA_.setZero(size(), robot_.mb().nrDof());
+  nextRawA_.setZero(size(), robot_.mb().nrDof());
   rawUpper_.setZero(size());
+  nextRawUpper_.setZero(size());
+  rowData_.reserve(size());
+  nextRows_.reserve(size());
   if(slackRoot_ && slackRoot_->size() != size()) throw std::invalid_argument("slack size mismatch");
   registerUpdates(Update::Value, &SSMPFLPositionFunction::updateValue, Update::Velocity, &SSMPFLPositionFunction::updateVelocity,
                   Update::Jacobian, &SSMPFLPositionFunction::updateJacobian, Update::NormalAcceleration,
@@ -121,14 +125,12 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
     if(!std::isfinite(nextDrift_[static_cast<int>(i)]) || !std::isfinite(nextBudget_[static_cast<int>(i)]))
       throw std::domain_error("nonfinite local model");
   }
-  std::vector<RowData> nextRows;
-  nextRows.reserve(ordered.size());
-  Eigen::MatrixXd nextRawA = dt_ * nextJ_;
-  if(!nextRawA.allFinite()) throw std::domain_error("nonfinite SSM+PFL Jacobian row");
-  Eigen::VectorXd nextRawUpper(size());
+  nextRows_.resize(ordered.size());
+  nextRawA_ = dt_ * nextJ_;
+  if(!nextRawA_.allFinite()) throw std::domain_error("nonfinite SSM+PFL Jacobian row");
   for(int i = 0; i < size(); ++i)
   {
-    RowData row;
+    auto & row = nextRows_[static_cast<size_t>(i)];
     row.directionalJacobian = nextJ_.row(i);
     row.robotApproach = row.directionalJacobian.dot(qdot);
     row.jacobianDrift = nextDrift_[i];
@@ -139,8 +141,7 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
     if(!std::isfinite(row.robotApproach) || !std::isfinite(row.accelerationBound) || !std::isfinite(separationRate)
        || !std::isfinite(accelerationTarget))
       throw std::domain_error("nonfinite SSM+PFL row");
-    nextRawUpper[i] = row.accelerationBound;
-    nextRows.push_back(std::move(row));
+    nextRawUpper_[i] = row.accelerationBound;
   }
   J_.swap(nextJ_);
   drift_.swap(nextDrift_);
@@ -148,9 +149,9 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
   human_.swap(nextHuman_);
   distance_.swap(nextDistance_);
   measurements_.swap(ordered);
-  rowData_.swap(nextRows);
-  rawA_.swap(nextRawA);
-  rawUpper_.swap(nextRawUpper);
+  rowData_.swap(nextRows_);
+  rawA_.swap(nextRawA_);
+  rawUpper_.swap(nextRawUpper_);
   if(slackRoot_)
   {
     slackRoot_->set(Eigen::VectorXd::Zero(size()));
