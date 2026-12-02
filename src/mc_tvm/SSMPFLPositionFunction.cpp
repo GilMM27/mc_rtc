@@ -20,16 +20,14 @@ SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
                                                std::map<std::string, RegionParameters> regions,
                                                double stoppingTime,
                                                double minMobility,
-                                               double minMassEigenvalue,
-                                               tvm::VariablePtr slackRoot)
+                                               double minMassEigenvalue)
 : Function(static_cast<int>(links.size() * regions.size())), robot_(robot), q_(robot.tvmRobot().q()),
-  slackRoot_(std::move(slackRoot)), dt_(dt), stoppingTime_(stoppingTime), minMobility_(minMobility),
+  dt_(dt), stoppingTime_(stoppingTime), minMobility_(minMobility),
   minMassEigenvalue_(minMassEigenvalue), regions_(std::move(regions)), inertia_(robot.mb()),
   fullJ_(6, robot.mb().nrDof()), fullJdot_(6, robot.mb().nrDof()),
   nextJ_(Eigen::MatrixXd::Zero(size(), robot.mb().nrDof())), J_(nextJ_), nextDrift_(Eigen::VectorXd::Zero(size())),
   drift_(nextDrift_), nextBudget_(Eigen::VectorXd::Zero(size())), budget_(nextBudget_),
-  nextHuman_(Eigen::VectorXd::Zero(size())), human_(nextHuman_), nextDistance_(Eigen::VectorXd::Zero(size())),
-  distance_(nextDistance_)
+  nextHuman_(Eigen::VectorXd::Zero(size())), human_(nextHuman_), scale_(Eigen::VectorXd::Ones(size()))
 {
   if(links.empty() || regions_.empty() || !std::isfinite(dt_) || dt_ <= 0 || !std::isfinite(1.0 / dt_)
      || !std::isfinite(stoppingTime_) || stoppingTime_ <= 0 || !std::isfinite(minMobility_) || minMobility_ < 0
@@ -53,7 +51,6 @@ SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
   nextRawUpper_.setZero(size());
   rowData_.reserve(size());
   nextRows_.reserve(size());
-  if(slackRoot_ && slackRoot_->size() != size()) throw std::invalid_argument("slack size mismatch");
   registerUpdates(Update::Value, &SSMPFLPositionFunction::updateValue, Update::Velocity, &SSMPFLPositionFunction::updateVelocity,
                   Update::Jacobian, &SSMPFLPositionFunction::updateJacobian, Update::NormalAcceleration,
                   &SSMPFLPositionFunction::updateNormalAcceleration, Update::Budget, &SSMPFLPositionFunction::updateBudget);
@@ -63,7 +60,6 @@ SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
   addOutputDependency<SSMPFLPositionFunction>(Output::NormalAcceleration, Update::NormalAcceleration);
   addOutputDependency<SSMPFLPositionFunction>(Output::Budget, Update::Budget);
   addVariable(q_, false);
-  if(slackRoot_) addVariable(slackRoot_, false);
 }
 
 void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & batch)
@@ -121,7 +117,6 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
     const double combined = ssm + pfl + nextHuman_[static_cast<int>(i)];
     if(!std::isfinite(combined)) throw std::domain_error("nonfinite SSM+PFL budget");
     nextBudget_[static_cast<int>(i)] = std::max(0.0, combined);
-    nextDistance_[static_cast<int>(i)] = m.distance;
     if(!std::isfinite(nextDrift_[static_cast<int>(i)]) || !std::isfinite(nextBudget_[static_cast<int>(i)]))
       throw std::domain_error("nonfinite local model");
   }
@@ -147,16 +142,13 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
   drift_.swap(nextDrift_);
   budget_.swap(nextBudget_);
   human_.swap(nextHuman_);
-  distance_.swap(nextDistance_);
+  // Unit gain maps the budget to clearance. Scale the full row so the
+  // clearance stays inside the damper interaction range.
+  scale_ = budget_.array().max(1.).inverse().matrix();
   measurements_.swap(ordered);
   rowData_.swap(nextRows_);
   rawA_.swap(nextRawA_);
   rawUpper_.swap(nextRawUpper_);
-  if(slackRoot_)
-  {
-    slackRoot_->set(Eigen::VectorXd::Zero(size()));
-    tvm::dot(slackRoot_)->set(Eigen::VectorXd::Zero(size()));
-  }
   active_ = true;
 }
 
@@ -166,13 +158,7 @@ void SSMPFLPositionFunction::clear()
   drift_.setZero();
   budget_.setZero();
   human_.setZero();
-  distance_.setZero();
   publishedBudget_.setZero();
-  if(slackRoot_)
-  {
-    slackRoot_->set(Eigen::VectorXd::Zero(size()));
-    tvm::dot(slackRoot_)->set(Eigen::VectorXd::Zero(size()));
-  }
   measurements_.clear();
   rowData_.clear();
   rawA_.setZero(size(), robot_.mb().nrDof());
@@ -182,27 +168,20 @@ void SSMPFLPositionFunction::clear()
 
 void SSMPFLPositionFunction::updateValue()
 {
-  value_ = distance_;
-  if(slackRoot_) value_ += slackRoot_->value();
+  value_ = scale_.cwiseProduct(budget_);
 }
 
 void SSMPFLPositionFunction::updateVelocity()
 {
-  velocity_ = human_ - J_ * rbd::dofToVector(robot_.mb(), robot_.alpha());
-  if(slackRoot_) velocity_ += tvm::dot(slackRoot_)->value();
+  velocity_ = -scale_.cwiseProduct(J_ * rbd::dofToVector(robot_.mb(), robot_.alpha()));
 }
 
 void SSMPFLPositionFunction::updateJacobian()
 {
-  jacobian_[q_.get()] = -J_;
-  if(slackRoot_)
-  {
-    jacobian_[slackRoot_.get()].setZero();
-    if(active_) jacobian_[slackRoot_.get()].diagonal().setOnes();
-  }
+  jacobian_[q_.get()] = -(scale_.asDiagonal() * J_);
 }
 
-void SSMPFLPositionFunction::updateNormalAcceleration() { normalAcceleration_ = -drift_; }
+void SSMPFLPositionFunction::updateNormalAcceleration() { normalAcceleration_ = -scale_.cwiseProduct(drift_); }
 
 void SSMPFLPositionFunction::updateBudget() { publishedBudget_ = budget_; }
 
