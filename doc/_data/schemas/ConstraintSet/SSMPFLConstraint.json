@@ -9,7 +9,6 @@
     "StoppingTimeSeconds": { "type": "number", "exclusiveMinimum": 0 },
     "MinDirectionalInverseMass": { "type": "number", "minimum": 0, "default": 1e-12 },
     "MinMassEigenvalue": { "type": "number", "exclusiveMinimum": 0, "default": 1e-9 },
-    "Weight": { "type": "number", "exclusiveMinimum": 0, "description": "Optional soft row penalty; omit for hard rows" },
     "Regions": {
       "type": "object",
       "minProperties": 1,

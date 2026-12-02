@@ -17,7 +17,7 @@ namespace mc_solver
  * model holds the measured witness, normal and human velocity fixed during a
  * controller step. A moving human can reduce the robot approach budget to zero.
  * This directional model does not bound tangential point velocity or contact
- * force. A positive weight enables one-sided soft speed slack in m/s.
+ * force. The solver enforces hard speed rows.
  */
 struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 {
@@ -31,8 +31,7 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
                    std::map<std::string, RegionParameters> regions,
                    double stoppingTime,
                    double minMobility = 1e-12,
-                   double minMassEigenvalue = 1e-9,
-                   double weight = 0);
+                   double minMassEigenvalue = 1e-9);
 
   /** Validate and replace a complete batch atomically.
    * An exception leaves the previous batch active. The caller must clear the
@@ -41,7 +40,6 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
   void setMeasurements(const std::vector<Measurement> & measurements);
   /** Deactivate all fixed pair rows as 0 <= 0. */
   void clear();
-  double softSlack(size_t row) const;
 
   const std::vector<std::pair<std::string, std::string>> & pairs() const noexcept;
   const std::map<std::string, RegionParameters> & regions() const noexcept;
@@ -57,14 +55,8 @@ private:
   void removePairDiagnostics();
   void toggleMonitor(size_t row);
   double pairValue(size_t row, bool budget) const;
-  double weight_;
-  double dt_;
-  tvm::VariablePtr slackRoot_;
-  tvm::VariablePtr slack_;
   std::shared_ptr<mc_tvm::SSMPFLPositionFunction> function_;
   tvm::TaskWithRequirementsPtr task_;
-  tvm::TaskWithRequirementsPtr slackBound_;
-  tvm::TaskWithRequirementsPtr slackObjective_;
   std::shared_ptr<mc_rtc::gui::StateBuilder> gui_;
   std::shared_ptr<mc_rtc::Logger> logger_;
   std::vector<std::string> pairLogKeys_;
