@@ -8,6 +8,7 @@
 
 #include <RBDyn/FD.h>
 #include <RBDyn/Jacobian.h>
+#include <sch/S_Object/S_Sphere.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -304,4 +305,71 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
   BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
   solver.problem().remove(*objective);
   solver.removeConstraintSet(fixed);
+}
+
+BOOST_AUTO_TEST_CASE(TestSSMPFLContactGeometry)
+{
+  configureRobotLoader();
+  auto rm = mc_rbdyn::RobotLoader::get_robot_module("JVRC1Fixed");
+  auto em = mc_rbdyn::RobotLoader::get_robot_module("env/ground");
+  auto robots = mc_rbdyn::loadRobotAndEnv(*rm, *em);
+  mc_solver::TVMQPSolver solver(robots, 0.005);
+  auto & robot = solver.robot();
+  auto & human = robots->robot(1);
+  const std::string wrist = "R_WRIST_Y_S";
+  std::vector<std::string> convexNames;
+  for(const auto & entry : robot.convexes()) { convexNames.push_back(entry.first); }
+  for(const auto & name : convexNames) { robot.removeConvex(name); }
+  const Eigen::Vector3d offset(0.1, 0.2, 0.3);
+  robot.addConvex("wrist_test", wrist, std::make_shared<sch::S_Sphere>(0.125), sva::PTransformd(offset));
+  const auto & joint = robot.mb().joint(robot.bodyIndexByName(wrist)).name();
+  mc_solver::SSMPFLConstraint constraint(robot, {joint}, 0.005, {{"hand", {140, 75000, 0.05}}}, 0.5);
+  solver.addConstraintSet(constraint);
+  const auto humanBody = human.mb().body(0).name();
+  rbd::Jacobian jac(robot.mb(), wrist);
+  jac.point(offset);
+  const Eigen::MatrixXd linear = jac.jacobian(robot.mb(), robot.mbc()).bottomRows(3);
+  Eigen::Index column;
+  BOOST_REQUIRE_GT(linear.colwise().squaredNorm().maxCoeff(&column), 1e-8);
+  const Eigen::Vector3d normal = linear.col(column).normalized();
+  const Eigen::Vector3d center = (sva::PTransformd(offset) * robot.bodyPosW(wrist)).translation();
+  auto humanSphere = std::make_shared<sch::S_Sphere>(0.125);
+  auto place = [&](double distance)
+  {
+    if(human.convexes().count("hand")) { human.removeConvex("hand"); }
+    const Eigen::Vector3d point = center + (0.25 + distance) * normal;
+    const auto local = sva::PTransformd(point) * human.bodyPosW(humanBody).inv();
+    human.addConvex("hand", humanBody, humanSphere, local);
+  };
+  place(0.02);
+  constraint.configureGeometry(human, mc_rtc::Configuration{});
+  auto tracking = mc_rtc::Configuration::fromYAMLData("acquired: true\nfresh: true\nage: 0.0");
+  const auto initialRobotState = robot.mbc();
+  for(double clearance : {0.02, 0.0, -0.01, 0.2})
+  {
+    robot.mbc() = initialRobotState;
+    place(clearance);
+    const auto update = constraint.updateGeometry(&tracking);
+    BOOST_REQUIRE_MESSAGE(update.canSolve, update.reason);
+    BOOST_REQUIRE_EQUAL(constraint.measurements().size(), 1);
+    BOOST_CHECK_SMALL(constraint.measurements()[0].distance - std::max(0., clearance), 1e-7);
+    BOOST_CHECK_GT(constraint.measurements()[0].normal.dot(normal), 0.99);
+    const auto & row = constraint.rowData()[0];
+    rbd::ForwardDynamics inertia(robot.mb());
+    inertia.computeH(robot.mb(), robot.mbc());
+    const auto factor = inertia.H().ldlt();
+    const double mobility = row.directionalJacobian.dot(factor.solve(row.directionalJacobian.transpose()));
+    BOOST_CHECK_GT(row.robotSpeedBudget, 0.);
+    BOOST_CHECK_SMALL(row.robotSpeedBudget - 140 / std::sqrt(75000.) * std::sqrt(mobility)
+                          - std::max(0., clearance - 0.05) / 0.5, 1e-10);
+    const Eigen::VectorXd direction = constraint.rows().row(0).transpose();
+    const Eigen::VectorXd target = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
+    const auto acceleration = robot.tvmRobot().alphaD();
+    auto objective = solver.problem().add(acceleration == target,
+        {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
+    BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+    BOOST_CHECK_SMALL(direction.dot(acceleration->value()) - constraint.bounds()[0], 1e-7);
+    solver.problem().remove(*objective);
+  }
+  solver.removeConstraintSet(constraint);
 }

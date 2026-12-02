@@ -169,7 +169,7 @@ void SSMPFLConstraint::measureGeometry(bool useHumanVelocity)
     measurement.region = region;
     measurement.link = link;
     measurement.distance = std::numeric_limits<double>::infinity();
-    for(const auto & candidate : convexPairs_[i])
+    for(auto & candidate : convexPairs_[i])
     {
       Eigen::Vector3d robotPoint, humanPoint;
       const double squared = sch::mc_rbdyn::distance(*candidate.query, robotPoint, humanPoint);
@@ -178,20 +178,32 @@ void SSMPFLConstraint::measureGeometry(bool useHumanVelocity)
         throw std::domain_error("invalid SCH witness at " + region + "/" + link);
       }
       const double distance = std::copysign(std::sqrt(std::abs(squared)), squared);
+      Eigen::Vector3d direction = humanPoint - robotPoint;
+      // The witness difference reverses when SCH reports penetration.
+      if(squared < 0.) { direction = -direction; }
+      const double norm = direction.norm();
+      if(std::isfinite(norm) && norm >= 1e-9)
+      {
+        candidate.lastNormal = direction / norm;
+      }
+      else if(!std::isfinite(norm) || std::abs(distance) >= 1e-9)
+      {
+        candidate.lastNormal.setZero();
+      }
       if(distance < measurement.distance)
       {
         measurement.distance = distance;
+        measurement.normal = candidate.lastNormal;
         measurement.robotBody = robot_.convex(candidate.robotGeometry).first;
         measurement.robotPointWorld = robotPoint;
         measurement.humanPointWorld = humanPoint;
       }
     }
-    const Eigen::Vector3d direction = measurement.humanPointWorld - measurement.robotPointWorld;
-    if(measurement.distance <= 0. || direction.norm() < 1e-9)
+    if(measurement.normal.squaredNorm() < 0.5)
     {
-      throw std::domain_error("convex contact or overlap at " + region + "/" + link);
+      throw std::domain_error("invalid SCH normal at " + region + "/" + link);
     }
-    measurement.normal = direction.normalized();
+    measurement.distance = std::max(0., measurement.distance);
     measurement.robotPointBodyLocal = localPoint(robot_, measurement.robotBody, measurement.robotPointWorld);
     if(useHumanVelocity)
     {
@@ -218,6 +230,10 @@ void SSMPFLConstraint::setMeasurements(const std::vector<Measurement> & measurem
 void SSMPFLConstraint::clear()
 {
   function_->clear();
+  for(auto & candidates : convexPairs_)
+  {
+    for(auto & candidate : candidates) { candidate.lastNormal.setZero(); }
+  }
   std::fill(monitorRobotPoints_.begin(), monitorRobotPoints_.end(), Eigen::Vector3d::Zero());
   std::fill(monitorHumanPoints_.begin(), monitorHumanPoints_.end(), Eigen::Vector3d::Zero());
 }

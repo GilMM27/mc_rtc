@@ -75,6 +75,7 @@ private:
   {
     std::string robotGeometry;
     std::shared_ptr<sch::CD_Pair> query;
+    Eigen::Vector3d lastNormal = Eigen::Vector3d::Zero();
   };
 
   const mc_rbdyn::Robot & robot_;
