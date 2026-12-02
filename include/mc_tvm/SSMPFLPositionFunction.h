@@ -22,7 +22,7 @@ struct Robot;
 namespace mc_tvm
 {
 
-/** Sampled distance function for fixed human-region and robot-link pairs.
+/** Sampled velocity-damper input for fixed human-region and robot-link pairs.
  *
  * Holds the measured witness geometry and human velocity fixed for one QP step.
  * Submit a complete snapshot with setMeasurements() before evaluating the function.
@@ -70,8 +70,7 @@ public:
                          std::map<std::string, RegionParameters> regions,
                          double stoppingTime,
                          double minMobility,
-                         double minMassEigenvalue,
-                         tvm::VariablePtr slackRoot = nullptr);
+                         double minMassEigenvalue);
 
   /** Replace the current snapshot after validating every pair. */
   void setMeasurements(const std::vector<Measurement> & batch);
@@ -101,7 +100,7 @@ private:
   void updateBudget();
 
   const mc_rbdyn::Robot & robot_;
-  tvm::VariablePtr q_, slackRoot_;
+  tvm::VariablePtr q_;
   double dt_, stoppingTime_, minMobility_, minMassEigenvalue_;
   std::map<std::string, RegionParameters> regions_;
   std::vector<std::pair<std::string, std::string>> pairs_;
@@ -111,7 +110,7 @@ private:
   std::map<std::string, rbd::Jacobian> jacobians_;
   Eigen::MatrixXd fullJ_, fullJdot_, nextJ_, J_;
   Eigen::VectorXd nextDrift_, drift_, nextBudget_, budget_, nextHuman_, human_;
-  Eigen::VectorXd nextDistance_, distance_, publishedBudget_;
+  Eigen::VectorXd scale_, publishedBudget_;
   std::vector<RowData> rowData_;
   Eigen::MatrixXd rawA_;
   Eigen::VectorXd rawUpper_;

@@ -16,6 +16,20 @@
 
 #include "utils.h"
 
+namespace mc_solver
+{
+struct SSMPFLConstraintTestAccess
+{
+  static void setMeasurements(SSMPFLConstraint & constraint,
+                              const std::vector<SSMPFLConstraint::Measurement> & measurements)
+  {
+    constraint.setMeasurements(measurements);
+  }
+};
+} // namespace mc_solver
+
+using mc_solver::SSMPFLConstraintTestAccess;
+
 BOOST_AUTO_TEST_CASE(TestSSMPFLConstraint)
 {
   configureRobotLoader();
@@ -56,7 +70,7 @@ Regions:
   other.link = "elbow";
   other.distance = 0.3;
   const auto taskCount = solver.problem().tasks().size();
-  constraint->setMeasurements({other, measurement});
+  SSMPFLConstraintTestAccess::setMeasurements(*constraint, {other, measurement});
   BOOST_CHECK_EQUAL(solver.problem().tasks().size(), taskCount);
   BOOST_CHECK_EQUAL(constraint->pairs()[0].second, "wrist");
   BOOST_CHECK_EQUAL(constraint->pairs()[1].second, "elbow");
@@ -65,17 +79,17 @@ Regions:
   const Eigen::VectorXd firstBounds = constraint->bounds();
   auto replacement = measurement;
   replacement.distance = 0.4;
-  constraint->setMeasurements({replacement, other});
+  SSMPFLConstraintTestAccess::setMeasurements(*constraint, {replacement, other});
   BOOST_CHECK_GT(constraint->bounds()[0], firstBounds[0]);
   BOOST_CHECK_EQUAL(solver.problem().tasks().size(), taskCount);
-  constraint->setMeasurements({measurement, other});
+  SSMPFLConstraintTestAccess::setMeasurements(*constraint, {measurement, other});
   BOOST_CHECK_SMALL((constraint->bounds() - firstBounds).norm(), 1e-12);
   const Eigen::MatrixXd firstRows = constraint->rows();
   auto shifted = measurement;
   shifted.robotPointBodyLocal = Eigen::Vector3d(0.2, 0.3, 0.4);
-  constraint->setMeasurements({shifted, other});
+  SSMPFLConstraintTestAccess::setMeasurements(*constraint, {shifted, other});
   BOOST_CHECK_GT((constraint->rows().row(0) - firstRows.row(0)).norm(), 1e-8);
-  constraint->setMeasurements({measurement, other});
+  SSMPFLConstraintTestAccess::setMeasurements(*constraint, {measurement, other});
   BOOST_CHECK_SMALL((constraint->rows() - firstRows).norm(), 1e-12);
   const auto row = constraint->rowData()[0];
   BOOST_CHECK_SMALL((constraint->rows().row(0) - 0.005 * row.directionalJacobian).norm(), 1e-12);
@@ -104,13 +118,13 @@ Regions:
 
   auto invalid = measurement;
   invalid.distance = -1;
-  BOOST_CHECK_THROW(constraint->setMeasurements({invalid, other}), std::domain_error);
+  BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(*constraint, {invalid, other}), std::domain_error);
   auto invalidSecond = other;
   invalidSecond.distance = -1;
-  BOOST_CHECK_THROW(constraint->setMeasurements({replacement, invalidSecond}), std::domain_error);
+  BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(*constraint, {replacement, invalidSecond}), std::domain_error);
   BOOST_CHECK_SMALL((constraint->bounds() - firstBounds).norm(), 1e-12);
-  BOOST_CHECK_THROW(constraint->setMeasurements({measurement}), std::invalid_argument);
-  BOOST_CHECK_THROW(constraint->setMeasurements({measurement, measurement}), std::domain_error);
+  BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(*constraint, {measurement}), std::invalid_argument);
+  BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(*constraint, {measurement, measurement}), std::domain_error);
   BOOST_CHECK_SMALL((constraint->rows().row(0) - 0.005 * row.directionalJacobian).norm(), 1e-12);
   constraint->clear();
   BOOST_CHECK_SMALL(constraint->rows().norm(), 1e-12);
@@ -121,7 +135,7 @@ Regions:
   BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
   BOOST_CHECK_SMALL((acceleration->value() - desiredAcceleration).norm(), 1e-5);
   solver.problem().remove(*unconstrained);
-  constraint->setMeasurements({measurement, other});
+  SSMPFLConstraintTestAccess::setMeasurements(*constraint, {measurement, other});
   BOOST_CHECK_GT(constraint->rows().norm(), 1e-12);
   BOOST_CHECK_EQUAL(solver.problem().tasks().size(), taskCount);
   solver.removeConstraintSet(*constraint);
@@ -129,22 +143,13 @@ Regions:
   BOOST_CHECK_EQUAL(solver.problem().tasks().size(), originalTasks);
 
   config.add("Weight", 1e-6);
-  auto soft = mc_solver::ConstraintSetLoader::load<mc_solver::SSMPFLConstraint>(solver, config);
-  solver.addConstraintSet(*soft);
-  BOOST_CHECK_EQUAL(solver.problem().tasks().size(), originalTasks + 3);
-  soft->setMeasurements({measurement, other});
-  BOOST_CHECK_SMALL(soft->softSlack(0), 1e-12);
-  const Eigen::VectorXd softDirection = soft->rows().row(0).transpose();
-  const Eigen::VectorXd violatingTarget = softDirection * ((soft->bounds()[0] + 0.1) / softDirection.squaredNorm());
-  auto softObjective = solver.problem().add(acceleration == violatingTarget,
-                                            {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1e6)});
-  BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
-  BOOST_CHECK_GT(soft->softSlack(0), 0.01);
-  BOOST_CHECK_LE(soft->rows().row(0).dot(acceleration->value()) - soft->bounds()[0] - soft->softSlack(0), 1e-7);
-  solver.problem().remove(*softObjective);
-  solver.removeConstraintSet(*soft);
-  BOOST_CHECK_EQUAL(solver.problem().tasks().size(), originalTasks);
-
+  // Legacy configurations still load a single hard task.
+  auto legacy = mc_solver::ConstraintSetLoader::load<mc_solver::SSMPFLConstraint>(solver, config);
+  BOOST_REQUIRE(legacy);
+  solver.addConstraintSet(*legacy);
+  BOOST_CHECK_EQUAL(solver.problem().tasks().size(), originalTasks + 1);
+  solver.removeConstraintSet(*legacy);
+  config.remove("Weight");
   mc_solver::TasksQPSolver tasksSolver(robots, 0.005);
   BOOST_CHECK_THROW(mc_solver::ConstraintSetLoader::load(tasksSolver, config), std::runtime_error);
 }
@@ -166,7 +171,7 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
     mc_solver::SSMPFLConstraint::Measurement m;
     m.region = "hand"; m.link = "wrist"; m.robotBody = "R_WRIST_Y_S";
     m.normal = Eigen::Vector3d::UnitX(); m.distance = 0.08;
-    constraint.setMeasurements({m});
+    SSMPFLConstraintTestAccess::setMeasurements(constraint, {m});
     const Eigen::VectorXd direction = constraint.rows().row(0).transpose();
     BOOST_REQUIRE_GT(direction.squaredNorm(), 1e-12);
     const Eigen::VectorXd target = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
@@ -177,69 +182,42 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
     BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - constraint.bounds()[0], 1e-7);
     m.humanVelocity = Eigen::Vector3d(-100, 0, 0);
-    constraint.setMeasurements({m});
+    SSMPFLConstraintTestAccess::setMeasurements(constraint, {m});
     BOOST_CHECK_GT(firstBudget, 0);
     BOOST_CHECK_SMALL(constraint.rowData()[0].robotSpeedBudget, 1e-12);
     const double changedBound = constraint.bounds()[0];
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
     BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - changedBound, 1e-7);
+    m.humanVelocity = Eigen::Vector3d(3, 0, 0);
+    SSMPFLConstraintTestAccess::setMeasurements(constraint, {m});
+    BOOST_CHECK_GT(constraint.rowData()[0].robotSpeedBudget, 2.);
+    solver.problem().remove(*objective);
+    const Eigen::VectorXd scaledTarget = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
+    objective = solver.problem().add(acceleration == scaledTarget,
+        {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
+    BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+    BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - constraint.bounds()[0], 1e-7);
+    solver.problem().remove(*objective);
+    objective = solver.problem().add(acceleration == target,
+        {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
     const Eigen::VectorXd publishedBounds = constraint.bounds();
     m.distance = std::numeric_limits<double>::max();
-    BOOST_CHECK_THROW(constraint.setMeasurements({m}), std::domain_error);
+    BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(constraint, {m}), std::domain_error);
     BOOST_CHECK_SMALL((constraint.bounds() - publishedBounds).norm(), 1e-12);
     // The speed budget is finite here, but its acceleration target overflows.
     m.humanVelocity.setZero();
     m.distance = 2e306;
-    BOOST_CHECK_THROW(constraint.setMeasurements({m}), std::domain_error);
+    BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(constraint, {m}), std::domain_error);
     BOOST_CHECK_SMALL((constraint.bounds() - publishedBounds).norm(), 1e-12);
     m.distance = 0.08;
     m.normal.x() = std::numeric_limits<double>::quiet_NaN();
-    BOOST_CHECK_THROW(constraint.setMeasurements({m}), std::domain_error);
+    BOOST_CHECK_THROW(SSMPFLConstraintTestAccess::setMeasurements(constraint, {m}), std::domain_error);
     BOOST_CHECK_SMALL((constraint.bounds() - publishedBounds).norm(), 1e-12);
     constraint.clear();
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
     BOOST_CHECK_SMALL((acceleration->value() - target).norm(), 1e-5);
     solver.problem().remove(*objective);
     solver.removeConstraintSet(constraint);
-  }
-}
-
-BOOST_AUTO_TEST_CASE(TestSSMPFLSoftSlackAcrossTimesteps)
-{
-  configureRobotLoader();
-  auto rm = mc_rbdyn::RobotLoader::get_robot_module("JVRC1");
-  auto em = mc_rbdyn::RobotLoader::get_robot_module("env/ground");
-  for(double dt : {0.001, 0.005, 0.02})
-  {
-    for(double weight : {1e-6, 1.0})
-    {
-      auto robots = mc_rbdyn::loadRobotAndEnv(*rm, *em);
-      mc_solver::TVMQPSolver solver(robots, dt);
-      mc_solver::SSMPFLConstraint constraint(solver.robot(), {"wrist"}, dt,
-          {{"hand", {140, 75000, 0.05}}}, 0.5, 1e-12, 1e-9, weight);
-      solver.addConstraintSet(constraint);
-      mc_solver::SSMPFLConstraint::Measurement m;
-      m.region = "hand"; m.link = "wrist"; m.robotBody = "R_WRIST_Y_S";
-      m.normal = Eigen::Vector3d::UnitX(); m.distance = 0.05;
-      constraint.setMeasurements({m});
-      const Eigen::VectorXd direction = constraint.rows().row(0).transpose();
-      BOOST_REQUIRE_GT(direction.squaredNorm(), 1e-12);
-      const Eigen::VectorXd target = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
-      const auto acceleration = solver.robot().tvmRobot().alphaD();
-      auto objective = solver.problem().add(acceleration == target,
-          {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1e6)});
-      const Eigen::MatrixXd row = constraint.rows();
-      const Eigen::VectorXd bound = constraint.bounds();
-      BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
-      BOOST_CHECK_GT(constraint.softSlack(0), 0.01);
-      BOOST_CHECK_LE(row.row(0).dot(acceleration->value()) - bound[0] - constraint.softSlack(0), 1e-7);
-      constraint.clear();
-      BOOST_CHECK_SMALL(constraint.softSlack(0), 1e-12);
-      BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
-      BOOST_CHECK_SMALL((acceleration->value() - target).norm(), 1e-5);
-      solver.problem().remove(*objective);
-      solver.removeConstraintSet(constraint);
-    }
   }
 }
 
@@ -268,7 +246,7 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
       m.normal = Eigen::Vector3d(1.0, 0.4 * step, 0.2 * (step - 1)).normalized();
       m.robotPointBodyLocal = Eigen::Vector3d(0.04 * step, -0.03 * step, 0.02 * step);
       m.humanVelocity = (step - 1) * 0.08 * m.normal;
-      constraint.setMeasurements({m});
+      SSMPFLConstraintTestAccess::setMeasurements(constraint, {m});
       const Eigen::MatrixXd row = constraint.rows();
       const Eigen::VectorXd bound = constraint.bounds();
       const Eigen::VectorXd direction = row.row(0).transpose();
@@ -292,7 +270,7 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
   mc_solver::SSMPFLConstraint::Measurement m;
   m.region = "hand"; m.link = "base"; m.robotBody = solver.robot().mb().body(0).name();
   m.normal = Eigen::Vector3d::UnitX(); m.distance = 0.0; m.humanVelocity = -m.normal;
-  fixed.setMeasurements({m});
+  SSMPFLConstraintTestAccess::setMeasurements(fixed, {m});
   BOOST_CHECK_SMALL(fixed.rows().norm(), 1e-12);
   BOOST_CHECK_SMALL(fixed.bounds().norm(), 1e-12);
   BOOST_CHECK_SMALL(fixed.rowData()[0].robotSpeedBudget, 1e-12);
@@ -315,7 +293,7 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
   m.robotPointBodyLocal = Eigen::Vector3d(0.1, 0.2, 0.3);
   m.distance = 0.05;
   m.humanVelocity.setZero();
-  fixed.setMeasurements({m});
+  SSMPFLConstraintTestAccess::setMeasurements(fixed, {m});
   BOOST_CHECK_GT(fixed.rowData()[0].directionalJacobian.norm(), 0.0);
   BOOST_CHECK_LT(fixed.rowData()[0].directionalJacobian.norm(), 1e-5);
   BOOST_CHECK_GT(fixed.rowData()[0].robotSpeedBudget, 0.0);

@@ -4,14 +4,16 @@
 #include <mc_solver/TVMQPSolver.h>
 
 #include <mc_rbdyn/Robot.h>
+#include <mc_rbdyn/SCHAddon.h>
+#include <RBDyn/Jacobian.h>
+#include <sch/CD/CD_Pair.h>
 #include <mc_rtc/gui/Arrow.h>
 #include <mc_rtc/gui/Checkbox.h>
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/logging.h>
 #include <mc_tvm/SSMPFLPositionFunction.h>
 
-#include <tvm/Space.h>
-#include <tvm/task_dynamics/abstract/TaskDynamics.h>
+#include <tvm/task_dynamics/VelocityDamper.h>
 
 #include <algorithm>
 #include <cmath>
@@ -21,82 +23,24 @@
 namespace mc_solver
 {
 
-namespace
-{
-using mc_tvm::SSMPFLPositionFunction;
-
-class BudgetDynamics final : public tvm::task_dynamics::abstract::TaskDynamics
-{
-public:
-  explicit BudgetDynamics(std::shared_ptr<SSMPFLPositionFunction> f) : f_(std::move(f)) {}
-  class Impl final : public tvm::task_dynamics::abstract::TaskDynamicsImpl
-  {
-  public:
-    Impl(tvm::FunctionPtr f,
-         tvm::constraint::Type type,
-         const Eigen::VectorXd & rhs,
-         std::shared_ptr<SSMPFLPositionFunction> distance)
-    : TaskDynamicsImpl(tvm::task_dynamics::Order::Two, f, type, rhs), distance_(std::move(distance))
-    {
-      addInputDependency(Update::UpdateValue, *distance_, SSMPFLPositionFunction::Output::Budget);
-    }
-    void updateValue() override
-    {
-      // d_dot + dt*d_ddot >= h - b. With slack root x, dt*x_ddot is slack [m/s].
-      value_ = (distance_->humanSpeed() - distance_->budget() - function().velocity()) / distance_->dt();
-    }
-
-  private:
-    std::shared_ptr<SSMPFLPositionFunction> distance_;
-  };
-
-protected:
-  std::unique_ptr<tvm::task_dynamics::abstract::TaskDynamicsImpl> impl_(tvm::FunctionPtr f,
-                                                                        tvm::constraint::Type type,
-                                                                        const Eigen::VectorXd & rhs) const override
-  {
-    return std::make_unique<Impl>(f, type, rhs, f_);
-  }
-  tvm::task_dynamics::Order order_() const override { return tvm::task_dynamics::Order::Two; }
-
-private:
-  std::shared_ptr<SSMPFLPositionFunction> f_;
-};
-
-} // namespace
-
 SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    std::vector<std::string> links,
                                    double dt,
                                    std::map<std::string, RegionParameters> regions,
                                    double stoppingTime,
                                    double minMobility,
-                                   double minMassEigenvalue,
-                                   double weight)
-: weight_(weight), dt_(dt),
-  slackRoot_(weight > 0 ? tvm::Space(static_cast<int>(regions.size() * links.size())).createVariable("SSMPFL slack root") : nullptr),
-  slack_(slackRoot_ ? tvm::dot(slackRoot_, 2) : nullptr),
-  function_(std::make_shared<SSMPFLPositionFunction>(robot,
+                                   double minMassEigenvalue)
+: robot_(robot), function_(std::make_shared<mc_tvm::SSMPFLPositionFunction>(robot,
                                                      std::move(links),
                                                      dt,
                                                      std::move(regions),
                                                      stoppingTime,
                                                      minMobility,
-                                                     minMassEigenvalue,
-                                                     slackRoot_)),
+                                                     minMassEigenvalue)),
   monitored_(function_->pairs().size(), false), monitorRobotPoints_(function_->pairs().size(), Eigen::Vector3d::Zero()),
   monitorHumanPoints_(function_->pairs().size(), Eigen::Vector3d::Zero())
 {
-  if(slackRoot_)
-  {
-    slackRoot_->set(Eigen::VectorXd::Zero(pairs().size()));
-    tvm::dot(slackRoot_)->set(Eigen::VectorXd::Zero(pairs().size()));
-    slack_->set(Eigen::VectorXd::Zero(pairs().size()));
-  }
   if(backend_ != QPSolver::Backend::TVM) { throw std::invalid_argument("SSMPFLConstraint requires TVM backend"); }
-  if(!std::isfinite(weight_) || weight_ < 0) { throw std::invalid_argument("invalid SSM+PFL weight"); }
-  if(weight_ > 0 && (!std::isfinite(weight_ * dt_ * dt_) || weight_ * dt_ * dt_ == 0))
-    throw std::invalid_argument("SSM+PFL weight and timestep produce an invalid slack penalty");
 }
 
 const std::vector<std::pair<std::string, std::string>> & SSMPFLConstraint::pairs() const noexcept { return function_->pairs(); }
@@ -104,6 +48,161 @@ const std::map<std::string, SSMPFLConstraint::RegionParameters> & SSMPFLConstrai
 const std::vector<SSMPFLConstraint::RowData> & SSMPFLConstraint::rowData() const noexcept { return function_->rowData(); }
 const Eigen::MatrixXd & SSMPFLConstraint::rows() const noexcept { return function_->rows(); }
 const Eigen::VectorXd & SSMPFLConstraint::bounds() const noexcept { return function_->bounds(); }
+
+const std::vector<SSMPFLConstraint::Measurement> & SSMPFLConstraint::measurements() const noexcept
+{
+  return function_->measurements();
+}
+
+void SSMPFLConstraint::configureGeometry(const mc_rbdyn::Robot & human, const mc_rtc::Configuration & config)
+{
+  const double maxAge = config("MaxSampleAgeSeconds", 0.1);
+  const auto missing = config("MissingOrStale", std::string("hold"));
+  if(!std::isfinite(maxAge) || maxAge <= 0. || (missing != "hold" && missing != "clear"))
+  {
+    throw std::invalid_argument("Invalid ssmPfl geometry tracking policy");
+  }
+  const auto humanConvexes = config("HumanConvexes", std::map<std::string, std::string>{});
+  for(const auto & [region, convex] : humanConvexes)
+  {
+    if(!regions().count(region)) { throw std::invalid_argument("Unknown ssmPfl region " + region); }
+  }
+
+  // Associate fixed descendants' convexes with the joint that drives them.
+  std::map<std::string, std::vector<std::string>> linkGeometry;
+  for(const auto & pair : pairs()) { linkGeometry.try_emplace(pair.second); }
+  const auto & mb = robot_.mb();
+  for(const auto & [name, convex] : robot_.convexes())
+  {
+    for(int body = robot_.bodyIndexByName(convex.first); body >= 0; body = mb.parent(body))
+    {
+      const auto & joint = mb.joint(body);
+      const auto monitored = linkGeometry.find(joint.name());
+      if(monitored != linkGeometry.end())
+      {
+        monitored->second.push_back(name);
+        break;
+      }
+      if(joint.dof() != 0) { break; }
+    }
+  }
+
+  std::vector<std::string> humanGeometry;
+  std::vector<std::vector<ConvexPair>> convexPairs;
+  for(const auto & [region, link] : pairs())
+  {
+    const auto mapping = humanConvexes.find(region);
+    const auto & humanName = mapping == humanConvexes.end() ? region : mapping->second;
+    const auto & humanConvex = human.convex(humanName);
+    const auto & names = linkGeometry.at(link);
+    if(names.empty()) { throw std::invalid_argument("No robot collision convex for ssmPfl link " + link); }
+    humanGeometry.push_back(humanName);
+    auto & candidates = convexPairs.emplace_back();
+    for(const auto & name : names)
+    {
+      candidates.push_back({name, std::make_shared<sch::CD_Pair>(
+          robot_.convex(name).second.get(), humanConvex.second.get())});
+    }
+  }
+
+  useLastPose_ = config("UseLastPose", true);
+  maxSampleAge_ = maxAge;
+  clearWhenMissingOrStale_ = missing == "clear";
+  human_ = &human;
+  humanName_ = human.name();
+  humanGeometry_ = std::move(humanGeometry);
+  convexPairs_ = std::move(convexPairs);
+  geometryMeasurements_.reserve(pairs().size());
+  clear();
+}
+
+SSMPFLConstraint::GeometryUpdate SSMPFLConstraint::updateGeometry(const mc_rtc::Configuration * tracking)
+{
+  sampleAge_ = std::numeric_limits<double>::quiet_NaN();
+  auto stop = [this](bool canSolve, const char * reason) -> GeometryUpdate
+  {
+    clear();
+    return {canSolve, reason};
+  };
+  if(!human_) { return stop(false, "SSM+PFL human geometry is not configured"); }
+  if(!tracking) { return stop(false, "tracking status unavailable"); }
+  try
+  {
+    if(!(*tracking)("acquired", false)) { return stop(clearWhenMissingOrStale_, "human pose not acquired"); }
+    sampleAge_ = (*tracking)("age", -1.);
+    if(!std::isfinite(sampleAge_) || sampleAge_ < 0.) { return stop(false, "invalid human pose age"); }
+    const bool fresh = (*tracking)("fresh", false);
+    if(sampleAge_ > maxSampleAge_ || (!fresh && !useLastPose_))
+    {
+      return stop(clearWhenMissingOrStale_, "human pose stale");
+    }
+    measureGeometry(fresh && (*tracking)("velocityValid", false));
+    return {true, {}};
+  }
+  catch(const std::exception & e)
+  {
+    clear();
+    return {false, e.what()};
+  }
+}
+
+void SSMPFLConstraint::measureGeometry(bool useHumanVelocity)
+{
+  auto updateConvexes = [](const mc_rbdyn::Robot & robot)
+  {
+    for(const auto & [name, convex] : robot.convexes())
+    {
+      sch::mc_rbdyn::transform(*convex.second, robot.collisionTransform(name) * robot.bodyPosW(convex.first));
+    }
+  };
+  auto localPoint = [](const mc_rbdyn::Robot & robot, const std::string & body, const Eigen::Vector3d & point)
+  {
+    return (sva::PTransformd(point) * robot.bodyPosW(body).inv()).translation().eval();
+  };
+  updateConvexes(robot_);
+  updateConvexes(*human_);
+  geometryMeasurements_.clear();
+  for(size_t i = 0; i < pairs().size(); ++i)
+  {
+    const auto & [region, link] = pairs()[i];
+    auto & measurement = geometryMeasurements_.emplace_back();
+    measurement.region = region;
+    measurement.link = link;
+    measurement.distance = std::numeric_limits<double>::infinity();
+    for(const auto & candidate : convexPairs_[i])
+    {
+      Eigen::Vector3d robotPoint, humanPoint;
+      const double squared = sch::mc_rbdyn::distance(*candidate.query, robotPoint, humanPoint);
+      if(!std::isfinite(squared) || !robotPoint.allFinite() || !humanPoint.allFinite())
+      {
+        throw std::domain_error("invalid SCH witness at " + region + "/" + link);
+      }
+      const double distance = std::copysign(std::sqrt(std::abs(squared)), squared);
+      if(distance < measurement.distance)
+      {
+        measurement.distance = distance;
+        measurement.robotBody = robot_.convex(candidate.robotGeometry).first;
+        measurement.robotPointWorld = robotPoint;
+        measurement.humanPointWorld = humanPoint;
+      }
+    }
+    const Eigen::Vector3d direction = measurement.humanPointWorld - measurement.robotPointWorld;
+    if(measurement.distance <= 0. || direction.norm() < 1e-9)
+    {
+      throw std::domain_error("convex contact or overlap at " + region + "/" + link);
+    }
+    measurement.normal = direction.normalized();
+    measurement.robotPointBodyLocal = localPoint(robot_, measurement.robotBody, measurement.robotPointWorld);
+    if(useHumanVelocity)
+    {
+      const auto & body = human_->convex(humanGeometry_[i]).first;
+      rbd::Jacobian jacobian(human_->mb(), body, localPoint(*human_, body, measurement.humanPointWorld));
+      measurement.humanVelocity = jacobian.velocity(human_->mb(), human_->mbc()).linear();
+    }
+    measurement.witnessesValid = true;
+  }
+  setMeasurements(geometryMeasurements_);
+}
 
 void SSMPFLConstraint::setMeasurements(const std::vector<Measurement> & measurements)
 {
@@ -123,25 +222,12 @@ void SSMPFLConstraint::clear()
   std::fill(monitorHumanPoints_.begin(), monitorHumanPoints_.end(), Eigen::Vector3d::Zero());
 }
 
-double SSMPFLConstraint::softSlack(size_t row) const
-{
-  if(row >= pairs().size()) { throw std::out_of_range("SSM+PFL row index"); }
-  if(row >= function_->rowData().size()) { return 0.0; }
-  return slack_ ? std::max(0.0, dt_ * slack_->value()[static_cast<int>(row)]) : 0.0;
-}
-
 void SSMPFLConstraint::addToSolverImpl(QPSolver & solver)
 {
   auto & problem = TVMQPSolver::from_solver(solver).problem();
   gui_ = solver.gui();
   logger_ = solver.logger();
-  task_ = problem.add(function_ >= 0., BudgetDynamics(function_), {tvm::requirements::PriorityLevel(0)});
-  if(slack_)
-  {
-    slackBound_ = problem.add(slack_ >= 0., {tvm::requirements::PriorityLevel(0)});
-    slackObjective_ =
-        problem.add(slack_ == 0., {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(weight_ * dt_ * dt_)});
-  }
+  task_ = problem.add(function_ >= 0., tvm::task_dynamics::VelocityDamper(solver.dt(), tvm::task_dynamics::VelocityDamper::Config(2., 0., 2.)), {tvm::requirements::PriorityLevel(0)});
   addPairDiagnostics(solver);
 }
 
@@ -149,16 +235,6 @@ void SSMPFLConstraint::removeFromSolverImpl(QPSolver & solver)
 {
   removePairDiagnostics();
   auto & problem = TVMQPSolver::from_solver(solver).problem();
-  if(slackObjective_)
-  {
-    problem.remove(*slackObjective_);
-    slackObjective_.reset();
-  }
-  if(slackBound_)
-  {
-    problem.remove(*slackBound_);
-    slackBound_.reset();
-  }
   if(task_)
   {
     problem.remove(*task_);
@@ -181,12 +257,10 @@ void SSMPFLConstraint::addPairDiagnostics(QPSolver &)
     if(logger_)
     {
       const auto budgetKey = prefix + "robot_speed_budget_mps";
-      const auto slackKey = prefix + "soft_slack_mps";
       const auto distanceKey = prefix + "distance_m";
       logger_->addLogEntry(budgetKey, [this, i]() { return pairValue(i, true); });
-      logger_->addLogEntry(slackKey, [this, i]() { return i < function_->rowData().size() ? softSlack(i) : 0.0; });
       logger_->addLogEntry(distanceKey, [this, i]() { return pairValue(i, false); });
-      pairLogKeys_.insert(pairLogKeys_.end(), {budgetKey, slackKey, distanceKey});
+      pairLogKeys_.insert(pairLogKeys_.end(), {budgetKey, distanceKey});
     }
     if(gui_)
     {
@@ -256,9 +330,6 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
       const double stoppingTime = config("StoppingTimeSeconds");
       const double minMobility = config("MinDirectionalInverseMass", 1e-12);
       const double minMassEigenvalue = config("MinMassEigenvalue", 1e-9);
-      const double weight = config("Weight", 0.0);
-      if(config.has("Weight") && (!std::isfinite(weight) || weight <= 0))
-        mc_rtc::log::error_and_throw("SSM+PFL Weight must be positive and finite when supplied");
       const auto regionConfig = config("Regions");
       std::map<std::string, mc_solver::SSMPFLConstraint::RegionParameters> regions;
       for(const auto & name : regionConfig.keys())
@@ -270,9 +341,16 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
         p.distanceMarginM = entry("DistanceMarginM", 0.0);
         regions.emplace(name, p);
       }
-      return std::make_shared<mc_solver::SSMPFLConstraint>(solver.robot(robotIndex), links, solver.dt(),
-                                                           std::move(regions), stoppingTime, minMobility,
-                                                           minMassEigenvalue, weight);
+      auto constraint = std::make_shared<mc_solver::SSMPFLConstraint>(
+          solver.robot(robotIndex), links, solver.dt(), std::move(regions), stoppingTime, minMobility,
+          minMassEigenvalue);
+      if(config.has("Geometry"))
+      {
+        const auto geometry = config("Geometry");
+        const std::string human = geometry("HumanRobot");
+        constraint->configureGeometry(solver.robots().robot(human), geometry);
+      }
+      return constraint;
     });
 
 } // namespace
