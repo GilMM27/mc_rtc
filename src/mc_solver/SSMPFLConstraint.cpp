@@ -243,7 +243,11 @@ void SSMPFLConstraint::addToSolverImpl(QPSolver & solver)
   auto & problem = TVMQPSolver::from_solver(solver).problem();
   gui_ = solver.gui();
   logger_ = solver.logger();
-  task_ = problem.add(function_ >= 0., tvm::task_dynamics::VelocityDamper(solver.dt(), tvm::task_dynamics::VelocityDamper::Config(2., 0., 2.)), {tvm::requirements::PriorityLevel(0)});
+  // The damper receives the unscaled speed budget. Above this budget it releases the row.
+  constexpr double interactionSpeedBudget = 100.;
+  const tvm::task_dynamics::VelocityDamper::Config damper(interactionSpeedBudget, 0., interactionSpeedBudget);
+  task_ = problem.add(function_ >= 0., tvm::task_dynamics::VelocityDamper(solver.dt(), damper),
+                      {tvm::requirements::PriorityLevel(0)});
   addPairDiagnostics(solver);
 }
 

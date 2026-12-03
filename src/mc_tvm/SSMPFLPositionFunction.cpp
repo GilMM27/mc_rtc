@@ -27,7 +27,7 @@ SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
   fullJ_(6, robot.mb().nrDof()), fullJdot_(6, robot.mb().nrDof()),
   nextJ_(Eigen::MatrixXd::Zero(size(), robot.mb().nrDof())), J_(nextJ_), nextDrift_(Eigen::VectorXd::Zero(size())),
   drift_(nextDrift_), nextBudget_(Eigen::VectorXd::Zero(size())), budget_(nextBudget_),
-  nextHuman_(Eigen::VectorXd::Zero(size())), human_(nextHuman_), scale_(Eigen::VectorXd::Ones(size()))
+  nextHuman_(Eigen::VectorXd::Zero(size())), human_(nextHuman_)
 {
   if(links.empty() || regions_.empty() || !std::isfinite(dt_) || dt_ <= 0 || !std::isfinite(1.0 / dt_)
      || !std::isfinite(stoppingTime_) || stoppingTime_ <= 0 || !std::isfinite(minMobility_) || minMobility_ < 0
@@ -141,9 +141,6 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
   drift_.swap(nextDrift_);
   budget_.swap(nextBudget_);
   human_.swap(nextHuman_);
-  // Unit gain maps the budget to clearance. Scale the full row so the
-  // clearance stays inside the damper interaction range.
-  scale_ = budget_.array().max(1.).inverse().matrix();
   measurements_.swap(ordered);
   rowData_.swap(nextRows);
   rawA_.swap(nextRawA);
@@ -167,20 +164,20 @@ void SSMPFLPositionFunction::clear()
 
 void SSMPFLPositionFunction::updateValue()
 {
-  value_ = scale_.cwiseProduct(budget_);
+  value_ = budget_;
 }
 
 void SSMPFLPositionFunction::updateVelocity()
 {
-  velocity_ = -scale_.cwiseProduct(J_ * rbd::dofToVector(robot_.mb(), robot_.alpha()));
+  velocity_ = -J_ * rbd::dofToVector(robot_.mb(), robot_.alpha());
 }
 
 void SSMPFLPositionFunction::updateJacobian()
 {
-  jacobian_[q_.get()] = -(scale_.asDiagonal() * J_);
+  jacobian_[q_.get()] = -J_;
 }
 
-void SSMPFLPositionFunction::updateNormalAcceleration() { normalAcceleration_ = -scale_.cwiseProduct(drift_); }
+void SSMPFLPositionFunction::updateNormalAcceleration() { normalAcceleration_ = -drift_; }
 
 void SSMPFLPositionFunction::updateBudget() { publishedBudget_ = budget_; }
 

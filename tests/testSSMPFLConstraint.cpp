@@ -193,11 +193,25 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
     SSMPFLConstraintTestAccess::setMeasurements(constraint, {m});
     BOOST_CHECK_GT(constraint.rowData()[0].robotSpeedBudget, 2.);
     solver.problem().remove(*objective);
-    const Eigen::VectorXd scaledTarget = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
-    objective = solver.problem().add(acceleration == scaledTarget,
+    const Eigen::VectorXd overBudgetTarget = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
+    objective = solver.problem().add(acceleration == overBudgetTarget,
         {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
     BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - constraint.bounds()[0], 1e-7);
+    solver.problem().remove(*objective);
+    objective = solver.problem().add(acceleration == target,
+        {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
+    // A budget above the interaction threshold releases the damper row.
+    m.humanVelocity.x() = 101.;
+    SSMPFLConstraintTestAccess::setMeasurements(constraint, {m});
+    BOOST_REQUIRE_GT(constraint.rowData()[0].robotSpeedBudget, 100.);
+    solver.problem().remove(*objective);
+    const Eigen::VectorXd aboveThresholdTarget =
+        direction * ((constraint.bounds()[0] + 10.) / direction.squaredNorm());
+    objective = solver.problem().add(acceleration == aboveThresholdTarget,
+        {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
+    BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+    BOOST_CHECK_GT(constraint.rows().row(0).dot(acceleration->value()), constraint.bounds()[0]);
     solver.problem().remove(*objective);
     objective = solver.problem().add(acceleration == target,
         {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});

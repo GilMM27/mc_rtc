@@ -110,7 +110,7 @@ private:
   std::map<std::string, rbd::Jacobian> jacobians_;
   Eigen::MatrixXd fullJ_, fullJdot_, nextJ_, J_;
   Eigen::VectorXd nextDrift_, drift_, nextBudget_, budget_, nextHuman_, human_;
-  Eigen::VectorXd scale_, publishedBudget_;
+  Eigen::VectorXd publishedBudget_;
   std::vector<RowData> rowData_;
   Eigen::MatrixXd rawA_;
   Eigen::VectorXd rawUpper_;
