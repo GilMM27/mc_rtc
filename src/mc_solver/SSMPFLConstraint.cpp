@@ -10,8 +10,7 @@
 #include <mc_rtc/logging.h>
 #include <mc_tvm/SSMPFLPositionFunction.h>
 
-#include <tvm/Space.h>
-#include <tvm/task_dynamics/abstract/TaskDynamics.h>
+#include <tvm/task_dynamics/VelocityDamper.h>
 
 #include <algorithm>
 #include <cmath>
@@ -21,82 +20,24 @@
 namespace mc_solver
 {
 
-namespace
-{
-using mc_tvm::SSMPFLPositionFunction;
-
-class BudgetDynamics final : public tvm::task_dynamics::abstract::TaskDynamics
-{
-public:
-  explicit BudgetDynamics(std::shared_ptr<SSMPFLPositionFunction> f) : f_(std::move(f)) {}
-  class Impl final : public tvm::task_dynamics::abstract::TaskDynamicsImpl
-  {
-  public:
-    Impl(tvm::FunctionPtr f,
-         tvm::constraint::Type type,
-         const Eigen::VectorXd & rhs,
-         std::shared_ptr<SSMPFLPositionFunction> distance)
-    : TaskDynamicsImpl(tvm::task_dynamics::Order::Two, f, type, rhs), distance_(std::move(distance))
-    {
-      addInputDependency(Update::UpdateValue, *distance_, SSMPFLPositionFunction::Output::Budget);
-    }
-    void updateValue() override
-    {
-      // d_dot + dt*d_ddot >= h - b. With slack root x, dt*x_ddot is slack [m/s].
-      value_ = (distance_->humanSpeed() - distance_->budget() - function().velocity()) / distance_->dt();
-    }
-
-  private:
-    std::shared_ptr<SSMPFLPositionFunction> distance_;
-  };
-
-protected:
-  std::unique_ptr<tvm::task_dynamics::abstract::TaskDynamicsImpl> impl_(tvm::FunctionPtr f,
-                                                                        tvm::constraint::Type type,
-                                                                        const Eigen::VectorXd & rhs) const override
-  {
-    return std::make_unique<Impl>(f, type, rhs, f_);
-  }
-  tvm::task_dynamics::Order order_() const override { return tvm::task_dynamics::Order::Two; }
-
-private:
-  std::shared_ptr<SSMPFLPositionFunction> f_;
-};
-
-} // namespace
-
 SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    std::vector<std::string> links,
                                    double dt,
                                    std::map<std::string, RegionParameters> regions,
                                    double stoppingTime,
                                    double minMobility,
-                                   double minMassEigenvalue,
-                                   double weight)
-: weight_(weight), dt_(dt),
-  slackRoot_(weight > 0 ? tvm::Space(static_cast<int>(regions.size() * links.size())).createVariable("SSMPFL slack root") : nullptr),
-  slack_(slackRoot_ ? tvm::dot(slackRoot_, 2) : nullptr),
-  function_(std::make_shared<SSMPFLPositionFunction>(robot,
+                                   double minMassEigenvalue)
+: function_(std::make_shared<mc_tvm::SSMPFLPositionFunction>(robot,
                                                      std::move(links),
                                                      dt,
                                                      std::move(regions),
                                                      stoppingTime,
                                                      minMobility,
-                                                     minMassEigenvalue,
-                                                     slackRoot_)),
+                                                     minMassEigenvalue)),
   monitored_(function_->pairs().size(), false), monitorRobotPoints_(function_->pairs().size(), Eigen::Vector3d::Zero()),
   monitorHumanPoints_(function_->pairs().size(), Eigen::Vector3d::Zero())
 {
-  if(slackRoot_)
-  {
-    slackRoot_->set(Eigen::VectorXd::Zero(pairs().size()));
-    tvm::dot(slackRoot_)->set(Eigen::VectorXd::Zero(pairs().size()));
-    slack_->set(Eigen::VectorXd::Zero(pairs().size()));
-  }
   if(backend_ != QPSolver::Backend::TVM) { throw std::invalid_argument("SSMPFLConstraint requires TVM backend"); }
-  if(!std::isfinite(weight_) || weight_ < 0) { throw std::invalid_argument("invalid SSM+PFL weight"); }
-  if(weight_ > 0 && (!std::isfinite(weight_ * dt_ * dt_) || weight_ * dt_ * dt_ == 0))
-    throw std::invalid_argument("SSM+PFL weight and timestep produce an invalid slack penalty");
 }
 
 const std::vector<std::pair<std::string, std::string>> & SSMPFLConstraint::pairs() const noexcept { return function_->pairs(); }
@@ -123,25 +64,12 @@ void SSMPFLConstraint::clear()
   std::fill(monitorHumanPoints_.begin(), monitorHumanPoints_.end(), Eigen::Vector3d::Zero());
 }
 
-double SSMPFLConstraint::softSlack(size_t row) const
-{
-  if(row >= pairs().size()) { throw std::out_of_range("SSM+PFL row index"); }
-  if(row >= function_->rowData().size()) { return 0.0; }
-  return slack_ ? std::max(0.0, dt_ * slack_->value()[static_cast<int>(row)]) : 0.0;
-}
-
 void SSMPFLConstraint::addToSolverImpl(QPSolver & solver)
 {
   auto & problem = TVMQPSolver::from_solver(solver).problem();
   gui_ = solver.gui();
   logger_ = solver.logger();
-  task_ = problem.add(function_ >= 0., BudgetDynamics(function_), {tvm::requirements::PriorityLevel(0)});
-  if(slack_)
-  {
-    slackBound_ = problem.add(slack_ >= 0., {tvm::requirements::PriorityLevel(0)});
-    slackObjective_ =
-        problem.add(slack_ == 0., {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(weight_ * dt_ * dt_)});
-  }
+  task_ = problem.add(function_ >= 0., tvm::task_dynamics::VelocityDamper(solver.dt(), tvm::task_dynamics::VelocityDamper::Config(2., 0., 2.)), {tvm::requirements::PriorityLevel(0)});
   addPairDiagnostics(solver);
 }
 
@@ -149,16 +77,6 @@ void SSMPFLConstraint::removeFromSolverImpl(QPSolver & solver)
 {
   removePairDiagnostics();
   auto & problem = TVMQPSolver::from_solver(solver).problem();
-  if(slackObjective_)
-  {
-    problem.remove(*slackObjective_);
-    slackObjective_.reset();
-  }
-  if(slackBound_)
-  {
-    problem.remove(*slackBound_);
-    slackBound_.reset();
-  }
   if(task_)
   {
     problem.remove(*task_);
@@ -181,12 +99,10 @@ void SSMPFLConstraint::addPairDiagnostics(QPSolver &)
     if(logger_)
     {
       const auto budgetKey = prefix + "robot_speed_budget_mps";
-      const auto slackKey = prefix + "soft_slack_mps";
       const auto distanceKey = prefix + "distance_m";
       logger_->addLogEntry(budgetKey, [this, i]() { return pairValue(i, true); });
-      logger_->addLogEntry(slackKey, [this, i]() { return i < function_->rowData().size() ? softSlack(i) : 0.0; });
       logger_->addLogEntry(distanceKey, [this, i]() { return pairValue(i, false); });
-      pairLogKeys_.insert(pairLogKeys_.end(), {budgetKey, slackKey, distanceKey});
+      pairLogKeys_.insert(pairLogKeys_.end(), {budgetKey, distanceKey});
     }
     if(gui_)
     {
@@ -256,9 +172,6 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
       const double stoppingTime = config("StoppingTimeSeconds");
       const double minMobility = config("MinDirectionalInverseMass", 1e-12);
       const double minMassEigenvalue = config("MinMassEigenvalue", 1e-9);
-      const double weight = config("Weight", 0.0);
-      if(config.has("Weight") && (!std::isfinite(weight) || weight <= 0))
-        mc_rtc::log::error_and_throw("SSM+PFL Weight must be positive and finite when supplied");
       const auto regionConfig = config("Regions");
       std::map<std::string, mc_solver::SSMPFLConstraint::RegionParameters> regions;
       for(const auto & name : regionConfig.keys())
@@ -272,7 +185,7 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
       }
       return std::make_shared<mc_solver::SSMPFLConstraint>(solver.robot(robotIndex), links, solver.dt(),
                                                            std::move(regions), stoppingTime, minMobility,
-                                                           minMassEigenvalue, weight);
+                                                           minMassEigenvalue);
     });
 
 } // namespace
