@@ -43,6 +43,11 @@ Controller::Controller(mc_rbdyn::RobotModulePtr rm,
   /** Create posture task for actuated robots */
   for(auto & robot : robots())
   {
+    if(config.has("robots") && config("robots").has(robot.name())
+       && config("robots")(robot.name())("passive", false))
+    {
+      continue;
+    }
     if(robot.mb().nrDof() - robot.mb().joint(0).dof() > 0)
     {
       double stiffness = 1.0;
