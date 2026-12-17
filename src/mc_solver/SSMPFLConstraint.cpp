@@ -4,6 +4,7 @@
 #include <mc_solver/TVMQPSolver.h>
 
 #include <mc_rbdyn/Robot.h>
+#include <mc_rbdyn/SCHAddon.h>
 #include <mc_rtc/gui/Arrow.h>
 #include <mc_rtc/gui/Checkbox.h>
 #include <mc_rtc/gui/Label.h>
@@ -73,7 +74,7 @@ SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    double minMobility,
                                    double minMassEigenvalue,
                                    double weight)
-: weight_(weight), dt_(dt),
+: robot_(robot), weight_(weight), dt_(dt),
   slackRoot_(weight > 0 ? tvm::Space(static_cast<int>(regions.size() * links.size())).createVariable("SSMPFL slack root") : nullptr),
   slack_(slackRoot_ ? tvm::dot(slackRoot_, 2) : nullptr),
   function_(std::make_shared<SSMPFLPositionFunction>(robot,
@@ -114,6 +115,124 @@ void SSMPFLConstraint::setMeasurements(const std::vector<Measurement> & measurem
     monitorRobotPoints_[i] = ordered[i].robotPointWorld;
     monitorHumanPoints_[i] = ordered[i].humanPointWorld;
   }
+}
+
+struct SSMPFLConstraint::ConvexGeometry
+{
+  struct Candidate
+  {
+    std::string robotBody;
+    std::unique_ptr<sch::CD_Pair> query;
+  };
+
+  const mc_rbdyn::Robot * human = nullptr;
+  std::vector<std::vector<Candidate>> candidates;
+};
+
+void SSMPFLConstraint::configureConvexPairs(const mc_rbdyn::Robot & human)
+{
+  std::map<std::string, std::vector<std::string>> linkGeometry;
+  for(const auto & pair : pairs()) { linkGeometry.try_emplace(pair.second); }
+  const auto & mb = robot_.mb();
+  for(const auto & [name, convex] : robot_.convexes())
+  {
+    int body = robot_.bodyIndexByName(convex.first);
+    while(body >= 0)
+    {
+      const auto & joint = mb.joint(body);
+      auto link = linkGeometry.find(joint.name());
+      if(link != linkGeometry.end())
+      {
+        link->second.push_back(name);
+        break;
+      }
+      if(joint.dof() != 0) { break; }
+      body = mb.parent(body);
+    }
+  }
+
+  auto geometry = std::make_shared<ConvexGeometry>();
+  geometry->human = &human;
+  geometry->candidates.reserve(pairs().size());
+  for(const auto & [region, link] : pairs())
+  {
+    const auto & humanConvex = human.convex(region);
+    const auto & names = linkGeometry.at(link);
+    if(names.empty()) { throw std::invalid_argument("No collision convex for link " + link); }
+    auto & candidates = geometry->candidates.emplace_back();
+    for(const auto & name : names)
+    {
+      const auto & convex = robot_.convex(name);
+      candidates.push_back({convex.first, std::make_unique<sch::CD_Pair>(convex.second.get(), humanConvex.second.get())});
+    }
+  }
+  convexGeometry_ = std::move(geometry);
+}
+
+std::vector<SSMPFLConstraint::ConvexMeasurement> SSMPFLConstraint::measureConvexPairs(bool useHumanVelocity)
+{
+  if(!convexGeometry_) { throw std::logic_error("SSM+PFL convex pairs are not configured"); }
+  const auto & human = *convexGeometry_->human;
+  const auto updateConvexes = [](const mc_rbdyn::Robot & robot)
+  {
+    for(const auto & [name, convex] : robot.convexes())
+    {
+      sch::mc_rbdyn::transform(*convex.second, robot.collisionTransform(name) * robot.bodyPosW(convex.first));
+    }
+  };
+  updateConvexes(robot_);
+  updateConvexes(human);
+
+  const auto localPoint = [](const mc_rbdyn::Robot & robot, const std::string & body, const Eigen::Vector3d & point)
+  {
+    return (sva::PTransformd(point) * robot.bodyPosW(body).inv()).translation().eval();
+  };
+
+  std::vector<ConvexMeasurement> batch;
+  batch.reserve(pairs().size());
+  for(size_t i = 0; i < pairs().size(); ++i)
+  {
+    const auto & [region, link] = pairs()[i];
+    auto & sample = batch.emplace_back();
+    auto & measurement = sample.measurement;
+    measurement.region = region;
+    measurement.link = link;
+    measurement.distance = std::numeric_limits<double>::infinity();
+    for(const auto & candidate : convexGeometry_->candidates[i])
+    {
+      Eigen::Vector3d robotPoint, humanPoint;
+      const double signedSquared = sch::mc_rbdyn::distance(*candidate.query, robotPoint, humanPoint);
+      if(!std::isfinite(signedSquared) || !robotPoint.allFinite() || !humanPoint.allFinite())
+      {
+        throw std::runtime_error("Invalid SCH witness at " + region + "/" + link);
+      }
+      const double distance = std::copysign(std::sqrt(std::abs(signedSquared)), signedSquared);
+      if(distance < measurement.distance)
+      {
+        measurement.distance = distance;
+        measurement.robotBody = candidate.robotBody;
+        measurement.robotPointWorld = robotPoint;
+        measurement.humanPointWorld = humanPoint;
+      }
+    }
+    const Eigen::Vector3d separation = measurement.humanPointWorld - measurement.robotPointWorld;
+    if(measurement.distance <= 0. || separation.norm() < 1e-9)
+    {
+      throw std::runtime_error("Convex contact or overlap at " + region + "/" + link);
+    }
+    measurement.normal = separation.normalized();
+    measurement.robotPointBodyLocal = localPoint(robot_, measurement.robotBody, measurement.robotPointWorld);
+    measurement.witnessesValid = true;
+    if(useHumanVelocity)
+    {
+      const auto & body = human.convex(region).first;
+      rbd::Jacobian jacobian(human.mb(), body, localPoint(human, body, measurement.humanPointWorld));
+      measurement.humanVelocity = jacobian.velocity(human.mb(), human.mbc()).linear();
+    }
+    rbd::Jacobian jacobian(robot_.mb(), measurement.robotBody, measurement.robotPointBodyLocal);
+    sample.robotVelocity = jacobian.velocity(robot_.mb(), robot_.mbc()).linear();
+  }
+  return batch;
 }
 
 void SSMPFLConstraint::clear()
