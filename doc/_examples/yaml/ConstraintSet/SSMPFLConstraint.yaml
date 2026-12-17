@@ -1,4 +1,4 @@
-# TVM position-level distance function with an SSM+PFL speed dynamic.
+# Hard TVM acceleration rows limit next-step robot approach speed.
 # The controller supplies a complete fresh snapshot and clears the constraint
 # and skips the QP whenever the snapshot is unavailable or invalid.
 type: ssmPfl

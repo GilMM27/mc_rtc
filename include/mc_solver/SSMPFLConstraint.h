@@ -1,7 +1,7 @@
 #pragma once
 
 #include <mc_solver/ConstraintSet.h>
-#include <mc_tvm/SSMPFLPositionFunction.h>
+#include <mc_tvm/SSMPFLVelocityDamperFunction.h>
 
 #include <mc_rtc/gui/StateBuilder.h>
 #include <mc_rtc/log/Logger.h>
@@ -12,8 +12,9 @@ namespace mc_solver
 
 /** TVM SSM + PFL speed constraint with a fixed number of region/link pairs.
  *
- * Each measured distance is represented by a sampled position-level function;
- * an order-two task dynamic limits next-step robot approach speed. The local
+ * With h = speedBudget - Jn*qdot, Eqs. (7)-(8) of Safe Execution of RL Policies
+ * give h_dot + h/dt >= 0 for a frozen budget. The resulting hard inequality
+ * dt*Jn*qddot <= h - dt*jacobianDrift has units of m/s. The local
  * model holds the measured witness, normal and human velocity fixed during a
  * controller step. A moving human can reduce the robot approach budget to zero.
  * This directional model does not bound tangential point velocity or contact
@@ -21,9 +22,9 @@ namespace mc_solver
  */
 struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 {
-  using RegionParameters = mc_tvm::SSMPFLPositionFunction::RegionParameters;
-  using Measurement = mc_tvm::SSMPFLPositionFunction::Measurement;
-  using RowData = mc_tvm::SSMPFLPositionFunction::RowData;
+  using RegionParameters = mc_tvm::SSMPFLVelocityDamperFunction::RegionParameters;
+  using Measurement = mc_tvm::SSMPFLVelocityDamperFunction::Measurement;
+  using RowData = mc_tvm::SSMPFLVelocityDamperFunction::RowData;
 
   SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                    std::vector<std::string> links,
@@ -46,7 +47,7 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 
   /** Cache SCH pairs for the configured links and the human's named region convexes. */
   void configureConvexPairs(const mc_rbdyn::Robot & human);
-  /** Measure the current geometry. Throws on invalid witnesses or overlap. */
+  /** Measure the current geometry. Valid overlap uses zero clearance. */
   std::vector<ConvexMeasurement> measureConvexPairs(bool useHumanVelocity);
   /** Deactivate all fixed pair rows as 0 <= 0. */
   void clear();
@@ -68,7 +69,7 @@ private:
   struct ConvexGeometry;
   const mc_rbdyn::Robot & robot_;
   std::shared_ptr<ConvexGeometry> convexGeometry_;
-  std::shared_ptr<mc_tvm::SSMPFLPositionFunction> function_;
+  std::shared_ptr<mc_tvm::SSMPFLVelocityDamperFunction> function_;
   tvm::TaskWithRequirementsPtr task_;
   std::shared_ptr<mc_rtc::gui::StateBuilder> gui_;
   std::shared_ptr<mc_rtc::Logger> logger_;

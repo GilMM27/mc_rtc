@@ -3,11 +3,11 @@
 #include <mc_tvm/api.h>
 
 #include <tvm/Variable.h>
-#include <tvm/function/abstract/Function.h>
+#include <tvm/function/abstract/LinearFunction.h>
 
-#include <Eigen/Core>
 #include <RBDyn/FD.h>
 #include <RBDyn/Jacobian.h>
+#include <Eigen/Core>
 
 #include <map>
 #include <string>
@@ -27,7 +27,7 @@ namespace mc_tvm
  * Holds the measured witness geometry and human velocity fixed for one QP step.
  * Submit a complete snapshot with setMeasurements() before evaluating the function.
  */
-class MC_TVM_DLLAPI SSMPFLPositionFunction final : public tvm::function::abstract::Function
+class MC_TVM_DLLAPI SSMPFLVelocityDamperFunction final : public tvm::function::abstract::LinearFunction
 {
 public:
   struct RegionParameters
@@ -61,16 +61,16 @@ public:
     double accelerationBound = 0;
   };
 
-  SET_OUTPUTS(SSMPFLPositionFunction, Budget)
-  SET_UPDATES(SSMPFLPositionFunction, Value, Velocity, Jacobian, NormalAcceleration, Budget)
+  using Output = tvm::function::abstract::LinearFunction::Output;
+  SET_UPDATES(SSMPFLVelocityDamperFunction, Jacobian, B)
 
-  SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
-                         std::vector<std::string> links,
-                         double dt,
-                         std::map<std::string, RegionParameters> regions,
-                         double stoppingTime,
-                         double minMobility,
-                         double minMassEigenvalue);
+  SSMPFLVelocityDamperFunction(const mc_rbdyn::Robot & robot,
+                               std::vector<std::string> links,
+                               double dt,
+                               std::map<std::string, RegionParameters> regions,
+                               double stoppingTime,
+                               double minMobility,
+                               double minMassEigenvalue);
 
   /** Replace the current snapshot after validating every pair. */
   void setMeasurements(const std::vector<Measurement> & batch);
@@ -78,11 +78,6 @@ public:
   /** Deactivate all rows and clear the current snapshot. */
   void clear();
 
-  /** Speed budget updated by the TVM Budget output, in m/s. */
-  const Eigen::VectorXd & budget() const { return publishedBudget_; }
-  const Eigen::MatrixXd & directionalJacobian() const { return J_; }
-  const Eigen::VectorXd & drift() const { return drift_; }
-  const Eigen::VectorXd & humanSpeed() const { return human_; }
   const std::vector<Measurement> & measurements() const { return measurements_; }
   const auto & pairs() const { return pairs_; }
   const auto & regions() const { return regions_; }
@@ -93,14 +88,11 @@ public:
   double dt() const { return dt_; }
 
 private:
-  void updateValue();
-  void updateVelocity();
   void updateJacobian();
-  void updateNormalAcceleration();
-  void updateBudget();
+  void updateB();
 
   const mc_rbdyn::Robot & robot_;
-  tvm::VariablePtr q_;
+  tvm::VariablePtr acceleration_;
   double dt_, stoppingTime_, minMobility_, minMassEigenvalue_;
   std::map<std::string, RegionParameters> regions_;
   std::vector<std::pair<std::string, std::string>> pairs_;
@@ -108,9 +100,8 @@ private:
   std::vector<Measurement> measurements_;
   rbd::ForwardDynamics inertia_;
   std::map<std::string, rbd::Jacobian> jacobians_;
-  Eigen::MatrixXd fullJ_, fullJdot_, nextJ_, J_;
-  Eigen::VectorXd nextDrift_, drift_, nextBudget_, budget_, nextHuman_, human_;
-  Eigen::VectorXd scale_, publishedBudget_;
+  Eigen::MatrixXd fullJ_, fullJdot_, nextJ_;
+  Eigen::VectorXd nextDrift_, nextBudget_, nextHuman_;
   std::vector<RowData> rowData_, nextRows_;
   Eigen::MatrixXd rawA_, nextRawA_;
   Eigen::VectorXd rawUpper_, nextRawUpper_;

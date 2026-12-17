@@ -1,10 +1,10 @@
-#include <mc_tvm/SSMPFLPositionFunction.h>
+#include <mc_tvm/SSMPFLVelocityDamperFunction.h>
 
 #include <mc_rbdyn/Robot.h>
 #include <mc_tvm/Robot.h>
 
-#include <Eigen/Cholesky>
 #include <RBDyn/MultiBodyConfig.h>
+#include <Eigen/Cholesky>
 
 #include <algorithm>
 #include <cmath>
@@ -14,20 +14,19 @@
 namespace mc_tvm
 {
 
-SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
-                                               std::vector<std::string> links,
-                                               double dt,
-                                               std::map<std::string, RegionParameters> regions,
-                                               double stoppingTime,
-                                               double minMobility,
-                                               double minMassEigenvalue)
-: Function(static_cast<int>(links.size() * regions.size())), robot_(robot), q_(robot.tvmRobot().q()),
-  dt_(dt), stoppingTime_(stoppingTime), minMobility_(minMobility),
+SSMPFLVelocityDamperFunction::SSMPFLVelocityDamperFunction(const mc_rbdyn::Robot & robot,
+                                                           std::vector<std::string> links,
+                                                           double dt,
+                                                           std::map<std::string, RegionParameters> regions,
+                                                           double stoppingTime,
+                                                           double minMobility,
+                                                           double minMassEigenvalue)
+: LinearFunction(static_cast<int>(links.size() * regions.size())), robot_(robot),
+  acceleration_(tvm::dot(robot.tvmRobot().q(), 2)), dt_(dt), stoppingTime_(stoppingTime), minMobility_(minMobility),
   minMassEigenvalue_(minMassEigenvalue), regions_(std::move(regions)), inertia_(robot.mb()),
   fullJ_(6, robot.mb().nrDof()), fullJdot_(6, robot.mb().nrDof()),
-  nextJ_(Eigen::MatrixXd::Zero(size(), robot.mb().nrDof())), J_(nextJ_), nextDrift_(Eigen::VectorXd::Zero(size())),
-  drift_(nextDrift_), nextBudget_(Eigen::VectorXd::Zero(size())), budget_(nextBudget_),
-  nextHuman_(Eigen::VectorXd::Zero(size())), human_(nextHuman_), scale_(Eigen::VectorXd::Ones(size()))
+  nextJ_(Eigen::MatrixXd::Zero(size(), robot.mb().nrDof())), nextDrift_(Eigen::VectorXd::Zero(size())),
+  nextBudget_(Eigen::VectorXd::Zero(size())), nextHuman_(Eigen::VectorXd::Zero(size()))
 {
   if(links.empty() || regions_.empty() || !std::isfinite(dt_) || dt_ <= 0 || !std::isfinite(1.0 / dt_)
      || !std::isfinite(stoppingTime_) || stoppingTime_ <= 0 || !std::isfinite(minMobility_) || minMobility_ < 0
@@ -51,18 +50,14 @@ SSMPFLPositionFunction::SSMPFLPositionFunction(const mc_rbdyn::Robot & robot,
   nextRawUpper_.setZero(size());
   rowData_.reserve(size());
   nextRows_.reserve(size());
-  registerUpdates(Update::Value, &SSMPFLPositionFunction::updateValue, Update::Velocity, &SSMPFLPositionFunction::updateVelocity,
-                  Update::Jacobian, &SSMPFLPositionFunction::updateJacobian, Update::NormalAcceleration,
-                  &SSMPFLPositionFunction::updateNormalAcceleration, Update::Budget, &SSMPFLPositionFunction::updateBudget);
-  addOutputDependency<SSMPFLPositionFunction>(Output::Value, Update::Value);
-  addOutputDependency<SSMPFLPositionFunction>(Output::Velocity, Update::Velocity);
-  addOutputDependency<SSMPFLPositionFunction>(Output::Jacobian, Update::Jacobian);
-  addOutputDependency<SSMPFLPositionFunction>(Output::NormalAcceleration, Update::NormalAcceleration);
-  addOutputDependency<SSMPFLPositionFunction>(Output::Budget, Update::Budget);
-  addVariable(q_, false);
+  registerUpdates(Update::Jacobian, &SSMPFLVelocityDamperFunction::updateJacobian, Update::B,
+                  &SSMPFLVelocityDamperFunction::updateB);
+  addOutputDependency<SSMPFLVelocityDamperFunction>(Output::Jacobian, Update::Jacobian);
+  addOutputDependency<SSMPFLVelocityDamperFunction>(Output::B, Update::B);
+  addVariable(acceleration_, true);
 }
 
-void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & batch)
+void SSMPFLVelocityDamperFunction::setMeasurements(const std::vector<Measurement> & batch)
 {
   if(batch.size() != pairs_.size()) throw std::invalid_argument("incomplete measurement batch");
   std::vector<Measurement> ordered(batch.size());
@@ -131,20 +126,11 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
     row.jacobianDrift = nextDrift_[i];
     row.robotSpeedBudget = nextBudget_[i];
     row.accelerationBound = row.robotSpeedBudget - row.robotApproach - dt_ * row.jacobianDrift;
-    const double separationRate = nextHuman_[i] - row.robotApproach;
-    const double accelerationTarget = (nextHuman_[i] - row.robotSpeedBudget - separationRate) / dt_;
-    if(!std::isfinite(row.robotApproach) || !std::isfinite(row.accelerationBound) || !std::isfinite(separationRate)
-       || !std::isfinite(accelerationTarget))
+    if(!std::isfinite(row.robotApproach) || !std::isfinite(row.accelerationBound)
+       || !std::isfinite(row.accelerationBound / dt_))
       throw std::domain_error("nonfinite SSM+PFL row");
     nextRawUpper_[i] = row.accelerationBound;
   }
-  J_.swap(nextJ_);
-  drift_.swap(nextDrift_);
-  budget_.swap(nextBudget_);
-  human_.swap(nextHuman_);
-  // Unit gain maps the budget to clearance. Scale the full row so the
-  // clearance stays inside the damper interaction range.
-  scale_ = budget_.array().max(1.).inverse().matrix();
   measurements_.swap(ordered);
   rowData_.swap(nextRows_);
   rawA_.swap(nextRawA_);
@@ -152,13 +138,8 @@ void SSMPFLPositionFunction::setMeasurements(const std::vector<Measurement> & ba
   active_ = true;
 }
 
-void SSMPFLPositionFunction::clear()
+void SSMPFLVelocityDamperFunction::clear()
 {
-  J_.setZero();
-  drift_.setZero();
-  budget_.setZero();
-  human_.setZero();
-  publishedBudget_.setZero();
   measurements_.clear();
   rowData_.clear();
   rawA_.setZero(size(), robot_.mb().nrDof());
@@ -166,23 +147,14 @@ void SSMPFLPositionFunction::clear()
   active_ = false;
 }
 
-void SSMPFLPositionFunction::updateValue()
+void SSMPFLVelocityDamperFunction::updateJacobian()
 {
-  value_ = scale_.cwiseProduct(budget_);
+  jacobian_[acceleration_.get()] = rawA_;
 }
 
-void SSMPFLPositionFunction::updateVelocity()
+void SSMPFLVelocityDamperFunction::updateB()
 {
-  velocity_ = -scale_.cwiseProduct(J_ * rbd::dofToVector(robot_.mb(), robot_.alpha()));
+  b_ = -rawUpper_;
 }
-
-void SSMPFLPositionFunction::updateJacobian()
-{
-  jacobian_[q_.get()] = -(scale_.asDiagonal() * J_);
-}
-
-void SSMPFLPositionFunction::updateNormalAcceleration() { normalAcceleration_ = -scale_.cwiseProduct(drift_); }
-
-void SSMPFLPositionFunction::updateBudget() { publishedBudget_ = budget_; }
 
 } // namespace mc_tvm

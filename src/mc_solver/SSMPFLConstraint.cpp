@@ -9,9 +9,9 @@
 #include <mc_rtc/gui/Checkbox.h>
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/logging.h>
-#include <mc_tvm/SSMPFLPositionFunction.h>
+#include <mc_tvm/SSMPFLVelocityDamperFunction.h>
 
-#include <tvm/task_dynamics/VelocityDamper.h>
+#include <tvm/task_dynamics/None.h>
 
 #include <algorithm>
 #include <cmath>
@@ -28,7 +28,7 @@ SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    double stoppingTime,
                                    double minMobility,
                                    double minMassEigenvalue)
-: robot_(robot), function_(std::make_shared<mc_tvm::SSMPFLPositionFunction>(robot,
+: robot_(robot), function_(std::make_shared<mc_tvm::SSMPFLVelocityDamperFunction>(robot,
                                                      std::move(links),
                                                      dt,
                                                      std::move(regions),
@@ -192,7 +192,7 @@ void SSMPFLConstraint::addToSolverImpl(QPSolver & solver)
   auto & problem = TVMQPSolver::from_solver(solver).problem();
   gui_ = solver.gui();
   logger_ = solver.logger();
-  task_ = problem.add(function_ >= 0., tvm::task_dynamics::VelocityDamper(solver.dt(), tvm::task_dynamics::VelocityDamper::Config(2., 0., 2.)), {tvm::requirements::PriorityLevel(0)});
+  task_ = problem.add(function_ <= 0., tvm::task_dynamics::None{}, {tvm::requirements::PriorityLevel(0)});
   addPairDiagnostics(solver);
 }
 

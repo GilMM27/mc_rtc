@@ -140,9 +140,9 @@ Regions:
   BOOST_CHECK_THROW(mc_solver::ConstraintSetLoader::load(tasksSolver, config), std::runtime_error);
 }
 
-// Exercise the order-two function over successive solves: a changed budget
+// Exercise the affine acceleration function over successive solves: a changed budget
 // must reach TVM even when the measured distance stays constant.
-BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
+BOOST_AUTO_TEST_CASE(TestSSMPFLVelocityDamper)
 {
   configureRobotLoader();
   auto rm = mc_rbdyn::RobotLoader::get_robot_module("JVRC1");
@@ -164,8 +164,14 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
     const auto acceleration = solver.robot().tvmRobot().alphaD();
     auto objective = solver.problem().add(acceleration == target,
         {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
+    const auto predictedSpeed = [&]()
+    {
+      const auto & row = constraint.rowData().front();
+      return row.robotApproach + dt * (row.directionalJacobian.dot(acceleration->value()) + row.jacobianDrift);
+    };
     const double firstBudget = constraint.rowData()[0].robotSpeedBudget;
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+    BOOST_CHECK_LE(predictedSpeed(), constraint.rowData().front().robotSpeedBudget + 1e-7);
     BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - constraint.bounds()[0], 1e-7);
     m.humanVelocity = Eigen::Vector3d(-100, 0, 0);
     constraint.setMeasurements({m});
@@ -173,15 +179,17 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
     BOOST_CHECK_SMALL(constraint.rowData()[0].robotSpeedBudget, 1e-12);
     const double changedBound = constraint.bounds()[0];
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+    BOOST_CHECK_LE(predictedSpeed(), constraint.rowData().front().robotSpeedBudget + 1e-7);
     BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - changedBound, 1e-7);
     m.humanVelocity = Eigen::Vector3d(3, 0, 0);
     constraint.setMeasurements({m});
     BOOST_CHECK_GT(constraint.rowData()[0].robotSpeedBudget, 2.);
     solver.problem().remove(*objective);
-    const Eigen::VectorXd scaledTarget = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
-    objective = solver.problem().add(acceleration == scaledTarget,
+    const Eigen::VectorXd largeBudgetTarget = direction * ((constraint.bounds()[0] + 0.1) / direction.squaredNorm());
+    objective = solver.problem().add(acceleration == largeBudgetTarget,
         {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+    BOOST_CHECK_LE(predictedSpeed(), constraint.rowData().front().robotSpeedBudget + 1e-7);
     BOOST_CHECK_LE(constraint.rows().row(0).dot(acceleration->value()) - constraint.bounds()[0], 1e-7);
     solver.problem().remove(*objective);
     objective = solver.problem().add(acceleration == target,
@@ -203,6 +211,16 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLPositionDynamics)
     BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
     BOOST_CHECK_SMALL((acceleration->value() - target).norm(), 1e-5);
     solver.problem().remove(*objective);
+    m.distance = 0.;
+    m.normal = Eigen::Vector3d::UnitX();
+    m.humanVelocity.setZero();
+    constraint.setMeasurements({m});
+    BOOST_CHECK_GT(constraint.rowData().front().robotSpeedBudget, 0.);
+    const Eigen::VectorXd axis = constraint.rows().row(0).transpose();
+    const Eigen::VectorXd conflict = axis * ((constraint.bounds()[0] + 0.1) / axis.squaredNorm());
+    auto hard = solver.problem().add(acceleration == conflict, {tvm::requirements::PriorityLevel(0)});
+    BOOST_CHECK(!solver.run(mc_solver::FeedbackType::None));
+    solver.problem().remove(*hard);
     solver.removeConstraintSet(constraint);
   }
 }
