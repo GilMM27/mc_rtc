@@ -38,6 +38,16 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
    * constraint and skip the QP when a measurement batch is invalid or stale.
    */
   void setMeasurements(const std::vector<Measurement> & measurements);
+  struct ConvexMeasurement
+  {
+    Measurement measurement;
+    Eigen::Vector3d robotVelocity;
+  };
+
+  /** Cache SCH pairs for the configured links and the human's named region convexes. */
+  void configureConvexPairs(const mc_rbdyn::Robot & human);
+  /** Measure the current geometry. Throws on invalid witnesses or overlap. */
+  std::vector<ConvexMeasurement> measureConvexPairs(bool useHumanVelocity);
   /** Deactivate all fixed pair rows as 0 <= 0. */
   void clear();
 
@@ -55,6 +65,9 @@ private:
   void removePairDiagnostics();
   void toggleMonitor(size_t row);
   double pairValue(size_t row, bool budget) const;
+  struct ConvexGeometry;
+  const mc_rbdyn::Robot & robot_;
+  std::shared_ptr<ConvexGeometry> convexGeometry_;
   std::shared_ptr<mc_tvm::SSMPFLPositionFunction> function_;
   tvm::TaskWithRequirementsPtr task_;
   std::shared_ptr<mc_rtc::gui::StateBuilder> gui_;
