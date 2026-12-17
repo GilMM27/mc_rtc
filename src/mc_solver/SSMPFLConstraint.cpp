@@ -216,11 +216,15 @@ std::vector<SSMPFLConstraint::ConvexMeasurement> SSMPFLConstraint::measureConvex
       }
     }
     const Eigen::Vector3d separation = measurement.humanPointWorld - measurement.robotPointWorld;
-    if(measurement.distance <= 0. || separation.norm() < 1e-9)
+    const double witnessDistance = separation.norm();
+    if(!std::isfinite(witnessDistance) || witnessDistance < 1e-9)
     {
-      throw std::runtime_error("Convex contact or overlap at " + region + "/" + link);
+      throw std::runtime_error("Degenerate SCH witness at " + region + "/" + link);
     }
-    measurement.normal = separation.normalized();
+    // Penetration witnesses reverse order. Keep the approach direction consistent.
+    measurement.normal = separation / std::copysign(witnessDistance, measurement.distance);
+    // Overlap has zero clearance for the position-level SSM speed budget.
+    measurement.distance = std::max(0., measurement.distance);
     measurement.robotPointBodyLocal = localPoint(robot_, measurement.robotBody, measurement.robotPointWorld);
     measurement.witnessesValid = true;
     if(useHumanVelocity)
