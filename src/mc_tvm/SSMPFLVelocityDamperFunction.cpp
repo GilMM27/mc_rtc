@@ -21,10 +21,12 @@ SSMPFLVelocityDamperFunction::SSMPFLVelocityDamperFunction(const mc_rbdyn::Robot
                                                            double stoppingTime,
                                                            double minMobility,
                                                            double minMassEigenvalue,
-                                                           std::optional<double> alpha)
+                                                           std::optional<double> alpha,
+                                                           MassFormulation massFormulation)
 : Function(static_cast<int>(links.size() * regions.size())), robot_(robot), qdot_(tvm::dot(robot.tvmRobot().q())),
   negativeDrift_(Eigen::VectorXd::Zero(size())), dt_(dt), alpha_(alpha.value_or(1. / dt)), stoppingTime_(stoppingTime),
-  minMobility_(minMobility), minMassEigenvalue_(minMassEigenvalue), regions_(std::move(regions)), inertia_(robot.mb()),
+  minMobility_(minMobility), minMassEigenvalue_(minMassEigenvalue), massFormulation_(massFormulation),
+  regions_(std::move(regions)), inertia_(robot.mb()),
   fullJ_(6, robot.mb().nrDof()), fullJdot_(6, robot.mb().nrDof()),
   nextJ_(Eigen::MatrixXd::Zero(size(), robot.mb().nrDof())), nextDrift_(Eigen::VectorXd::Zero(size())),
   nextBudget_(Eigen::VectorXd::Zero(size())), nextHuman_(Eigen::VectorXd::Zero(size()))
@@ -33,6 +35,8 @@ SSMPFLVelocityDamperFunction::SSMPFLVelocityDamperFunction(const mc_rbdyn::Robot
      || !std::isfinite(1.0 / dt_) || !std::isfinite(stoppingTime_) || stoppingTime_ <= 0 || !std::isfinite(minMobility_)
      || minMobility_ < 0 || !std::isfinite(minMassEigenvalue_) || minMassEigenvalue_ <= 0)
     throw std::invalid_argument("invalid SSM+PFL function settings");
+  if(massFormulation_ != MassFormulation::Directional && massFormulation_ != MassFormulation::CRB)
+    throw std::invalid_argument("invalid SSM+PFL mass formulation");
   for(const auto & [region, p] : regions_)
   {
     if(region.empty() || !std::isfinite(p.forceMaxN) || p.forceMaxN < 0 || !std::isfinite(p.stiffnessNPerM)
@@ -74,13 +78,51 @@ void SSMPFLVelocityDamperFunction::setMeasurements(const std::vector<Measurement
   const auto & mbc = robot_.mbc();
   const Eigen::VectorXd qdot = rbd::dofToVector(mb, robot_.alpha());
   if(qdot.size() != mb.nrDof() || !qdot.allFinite()) throw std::domain_error("invalid velocity");
-  inertia_.computeH(mb, mbc);
-  const auto & mass = inertia_.H();
-  if(mass.rows() != mb.nrDof() || mass.cols() != mb.nrDof() || !mass.allFinite())
-    throw std::domain_error("invalid mass matrix");
-  const Eigen::LDLT<Eigen::MatrixXd> factor(mass);
-  if(factor.info() != Eigen::Success || factor.vectorD().minCoeff() < minMassEigenvalue_)
-    throw std::domain_error("mass matrix is not positive definite");
+  Eigen::LDLT<Eigen::MatrixXd> factor;
+  Eigen::LDLT<Eigen::Matrix3d> centroidalFactor;
+  Eigen::Vector3d com = Eigen::Vector3d::Zero();
+  double totalMass = 0.;
+  if(massFormulation_ == MassFormulation::Directional)
+  {
+    inertia_.computeH(mb, mbc);
+    const auto & mass = inertia_.H();
+    if(mass.rows() != mb.nrDof() || mass.cols() != mb.nrDof() || !mass.allFinite())
+      throw std::domain_error("invalid mass matrix");
+    factor.compute(mass);
+    if(factor.info() != Eigen::Success || factor.vectorD().minCoeff() < minMassEigenvalue_)
+      throw std::domain_error("mass matrix is not positive definite");
+  }
+  else
+  {
+    for(const auto & body : mb.bodies())
+    {
+      const auto & inertia = body.inertia();
+      if(!std::isfinite(inertia.mass()) || inertia.mass() < 0. || !inertia.momentum().allFinite()
+         || !inertia.inertia().allFinite())
+        throw std::domain_error("invalid body inertia");
+      totalMass += inertia.mass();
+    }
+    if(!std::isfinite(totalMass) || totalMass <= 0.)
+      throw std::domain_error("invalid composite rigid body mass");
+    com = robot_.com();
+    if(!com.allFinite()) throw std::domain_error("invalid center of mass");
+
+    // Express each body inertia at the center of mass, in world-aligned axes.
+    // SVA stores angular components first; inertia() is the rotational block.
+    sva::RBInertiad composite(0., Eigen::Vector3d::Zero(), Eigen::Matrix3d::Zero().eval());
+    const sva::PTransformd X_com_0((-com).eval());
+    for(int i = 0; i < mb.nrBodies(); ++i)
+    {
+      composite += (mbc.bodyPosW[i] * X_com_0).transMul(mb.body(i).inertia());
+    }
+    const Eigen::Matrix3d centroidalInertia = composite.inertia();
+    if(!centroidalInertia.allFinite())
+      throw std::domain_error("invalid composite rigid body inertia");
+    centroidalFactor.compute(centroidalInertia);
+    if(centroidalFactor.info() != Eigen::Success || !centroidalFactor.vectorD().allFinite()
+       || centroidalFactor.vectorD().minCoeff() < minMassEigenvalue_)
+      throw std::domain_error("composite rigid body inertia is not positive definite");
+  }
   for(size_t i = 0; i < ordered.size(); ++i)
   {
     const auto & m = ordered[i];
@@ -100,10 +142,22 @@ void SSMPFLVelocityDamperFunction::setMeasurements(const std::vector<Measurement
     if(!fullJ_.allFinite() || !fullJdot_.allFinite()) throw std::domain_error("invalid Jacobian");
     nextJ_.row(static_cast<int>(i)) = n.transpose() * fullJ_.bottomRows(3);
     nextDrift_[static_cast<int>(i)] = (n.transpose() * fullJdot_.bottomRows(3) * qdot).value();
-    const double mobility =
-        nextJ_.row(static_cast<int>(i)).dot(factor.solve(nextJ_.row(static_cast<int>(i)).transpose()));
+    double mobility;
+    if(massFormulation_ == MassFormulation::Directional)
+    {
+      mobility = nextJ_.row(static_cast<int>(i)).dot(factor.solve(nextJ_.row(static_cast<int>(i)).transpose()));
+    }
+    else
+    {
+      // Wang, Dehio and Kheddar, Eq. (17): project the CRB inverse inertia along n.
+      // Use the same current-model witness as the point Jacobian.
+      const auto & pose = robot_.bodyPosW(m.robotBody);
+      const Eigen::Vector3d r = pose.rotation().transpose() * m.robotPointBodyLocal + pose.translation() - com;
+      const Eigen::Vector3d moment = r.cross(n);
+      mobility = 1. / totalMass + moment.dot(centroidalFactor.solve(moment));
+    }
     if(!std::isfinite(mobility) || mobility < -minMobility_)
-      throw std::domain_error("invalid directional inverse mass");
+      throw std::domain_error("invalid robot inverse mass");
     const auto & p = regions_.at(m.region);
     const double pfl = p.forceMaxN / std::sqrt(p.stiffnessNPerM) * std::sqrt(std::max(0.0, mobility));
     const double ssm = std::max(m.distance - p.distanceMarginM, 0.0) / stoppingTime_;

@@ -8,6 +8,7 @@
     "Links": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
     "StoppingTimeSeconds": { "type": "number", "exclusiveMinimum": 0 },
     "Alpha": { "type": "number", "exclusiveMinimum": 0, "description": "Velocity barrier gain in 1/s. Defaults to 1/dt for one-step enforcement. Smaller gains allow gradual recovery from overspeed." },
+    "MassFormulation": { "type": "string", "enum": ["directional", "crb"], "default": "directional", "description": "Robot effective mass for the PFL speed budget: joint-inertia projection or composite rigid body inertia at the contact witness." },
     "MinDirectionalInverseMass": { "type": "number", "minimum": 0, "default": 1e-12 },
     "MinMassEigenvalue": { "type": "number", "exclusiveMinimum": 0, "default": 1e-9 },
     "Regions": {

@@ -31,6 +31,13 @@ namespace mc_tvm
 class MC_TVM_DLLAPI SSMPFLVelocityDamperFunction final : public tvm::function::abstract::Function
 {
 public:
+  /** Robot effective mass model used in the PFL speed budget. */
+  enum class MassFormulation
+  {
+    Directional,
+    CRB
+  };
+
   struct RegionParameters
   {
     double forceMaxN = 0;
@@ -72,7 +79,8 @@ public:
                                double stoppingTime,
                                double minMobility,
                                double minMassEigenvalue,
-                               std::optional<double> alpha = std::nullopt);
+                               std::optional<double> alpha = std::nullopt,
+                               MassFormulation massFormulation = MassFormulation::Directional);
 
   double alpha() const { return alpha_; }
   const Eigen::VectorXd & negativeDrift() const { return negativeDrift_; }
@@ -100,6 +108,7 @@ private:
   tvm::VariablePtr qdot_;
   Eigen::VectorXd negativeDrift_;
   double dt_, alpha_, stoppingTime_, minMobility_, minMassEigenvalue_;
+  MassFormulation massFormulation_;
   std::map<std::string, RegionParameters> regions_;
   std::vector<std::pair<std::string, std::string>> pairs_;
   std::map<std::pair<std::string, std::string>, size_t> indices_;

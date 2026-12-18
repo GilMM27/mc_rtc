@@ -23,6 +23,7 @@ namespace mc_solver
  */
 struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 {
+  using MassFormulation = mc_tvm::SSMPFLVelocityDamperFunction::MassFormulation;
   using RegionParameters = mc_tvm::SSMPFLVelocityDamperFunction::RegionParameters;
   using Measurement = mc_tvm::SSMPFLVelocityDamperFunction::Measurement;
   using RowData = mc_tvm::SSMPFLVelocityDamperFunction::RowData;
@@ -34,7 +35,8 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
                    double stoppingTime,
                    double minMobility = 1e-12,
                    double minMassEigenvalue = 1e-9,
-                   std::optional<double> alpha = std::nullopt);
+                   std::optional<double> alpha = std::nullopt,
+                   MassFormulation massFormulation = MassFormulation::Directional);
 
   /** Validate and replace a complete batch atomically.
    * An exception leaves the previous batch active. The caller must clear the

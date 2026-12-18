@@ -5,6 +5,7 @@ type: ssmPfl
 robot: MainRobot
 Links: [joint_1, joint_2]
 StoppingTimeSeconds: 0.5
+MassFormulation: directional # Use crb for composite rigid body inertia.
 # Alpha: 50.0  # Optional gain in 1/s. Omit for one-step enforcement (1/dt).
 Regions:
   hand: { ForceMaxN: 140, StiffnessNPerM: 75000, DistanceMarginM: 0.05 }

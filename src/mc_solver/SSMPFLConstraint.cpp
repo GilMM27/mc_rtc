@@ -28,7 +28,8 @@ SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    double stoppingTime,
                                    double minMobility,
                                    double minMassEigenvalue,
-                                   std::optional<double> alpha)
+                                   std::optional<double> alpha,
+                                   MassFormulation massFormulation)
 : robot_(robot), function_(std::make_shared<mc_tvm::SSMPFLVelocityDamperFunction>(robot,
                                                                                   std::move(links),
                                                                                   dt,
@@ -36,7 +37,8 @@ SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                                                                   stoppingTime,
                                                                                   minMobility,
                                                                                   minMassEigenvalue,
-                                                                                  alpha)),
+                                                                                  alpha,
+                                                                                  massFormulation)),
   monitored_(function_->pairs().size(), false), monitorRobotPoints_(function_->pairs().size(), Eigen::Vector3d::Zero()),
   monitorHumanPoints_(function_->pairs().size(), Eigen::Vector3d::Zero())
 {
@@ -301,6 +303,13 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
       const double stoppingTime = config("StoppingTimeSeconds");
       const double minMobility = config("MinDirectionalInverseMass", 1e-12);
       const double minMassEigenvalue = config("MinMassEigenvalue", 1e-9);
+      using MassFormulation = mc_solver::SSMPFLConstraint::MassFormulation;
+      const std::string formulation = config.has("MassFormulation") ? static_cast<std::string>(config("MassFormulation"))
+                                                                    : "directional";
+      MassFormulation massFormulation;
+      if(formulation == "directional") { massFormulation = MassFormulation::Directional; }
+      else if(formulation == "crb") { massFormulation = MassFormulation::CRB; }
+      else { throw std::invalid_argument("SSM+PFL MassFormulation must be directional or crb"); }
       const auto regionConfig = config("Regions");
       std::map<std::string, mc_solver::SSMPFLConstraint::RegionParameters> regions;
       for(const auto & name : regionConfig.keys())
@@ -314,7 +323,8 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
       }
       return std::make_shared<mc_solver::SSMPFLConstraint>(solver.robot(robotIndex), links, solver.dt(),
                                                            std::move(regions), stoppingTime, minMobility,
-                                                           minMassEigenvalue, config("Alpha", 1. / solver.dt()));
+                                                           minMassEigenvalue, config("Alpha", 1. / solver.dt()),
+                                                           massFormulation);
     });
 
 } // namespace

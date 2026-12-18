@@ -8,6 +8,7 @@
 
 #include <RBDyn/FD.h>
 #include <RBDyn/Jacobian.h>
+#include <Eigen/Cholesky>
 
 #include <boost/test/unit_test.hpp>
 
@@ -329,4 +330,97 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
   BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
   solver.problem().remove(*objective);
   solver.removeConstraintSet(fixed);
+}
+
+BOOST_AUTO_TEST_CASE(TestSSMPFLMassFormulations)
+{
+  configureRobotLoader();
+  auto rm = mc_rbdyn::RobotLoader::get_robot_module("JVRC1Fixed");
+  auto em = mc_rbdyn::RobotLoader::get_robot_module("env/ground");
+  auto robots = mc_rbdyn::loadRobotAndEnv(*rm, *em);
+  mc_solver::TVMQPSolver solver(robots, 0.005);
+  auto config = mc_rtc::Configuration::fromYAMLData(R"(
+type: ssmPfl
+Links: [wrist]
+StoppingTimeSeconds: 0.5
+Regions:
+  hand: {ForceMaxN: 140, StiffnessNPerM: 75000, DistanceMarginM: 0.05}
+)");
+  auto defaultConstraint = mc_solver::ConstraintSetLoader::load<mc_solver::SSMPFLConstraint>(solver, config);
+  config.add("MassFormulation", std::string("directional"));
+  auto directional = mc_solver::ConstraintSetLoader::load<mc_solver::SSMPFLConstraint>(solver, config);
+  config.add("MassFormulation", std::string("crb"));
+  auto crb = mc_solver::ConstraintSetLoader::load<mc_solver::SSMPFLConstraint>(solver, config);
+  config.add("MassFormulation", std::string("unknown"));
+  BOOST_CHECK_THROW(mc_solver::ConstraintSetLoader::load(solver, config), std::invalid_argument);
+  BOOST_REQUIRE(defaultConstraint);
+  BOOST_REQUIRE(directional);
+  BOOST_REQUIRE(crb);
+
+  auto & robot = solver.robot();
+  mc_solver::SSMPFLConstraint::Measurement m;
+  m.region = "hand";
+  m.link = "wrist";
+  m.robotBody = "R_WRIST_Y_S";
+  m.distance = 0.08;
+  bool differentBudgets = false;
+  for(double position : {-0.15, 0.15})
+  {
+    for(auto & joint : robot.q()) if(joint.size() == 1) joint[0] = position;
+    robot.forwardKinematics();
+    robot.forwardVelocity();
+    for(int step = 0; step < 3; ++step)
+    {
+      m.normal = Eigen::Vector3d(1., 0.4 * step, 0.2 * (step - 1)).normalized();
+      m.robotPointBodyLocal = Eigen::Vector3d(0.05 * step, -0.02 * step, 0.03 * step);
+      m.humanVelocity = 0.01 * m.normal;
+      const auto & pose = robot.bodyPosW(m.robotBody);
+      const Eigen::Vector3d point = pose.rotation().transpose() * m.robotPointBodyLocal + pose.translation();
+
+      // Independently aggregate the full spatial inertia at the point and
+      // project its inverse onto a pure linear impulse along the normal.
+      Eigen::Matrix6d pointInertia = Eigen::Matrix6d::Zero();
+      const sva::PTransformd X_point_0((-point).eval());
+      for(int i = 0; i < robot.mb().nrBodies(); ++i)
+      {
+        const auto X_point_i = robot.mbc().bodyPosW[i] * X_point_0;
+        pointInertia += X_point_i.transMul(robot.mb().body(i).inertia()).matrix();
+      }
+      Eigen::Vector6d impulse = Eigen::Vector6d::Zero();
+      impulse.tail<3>() = m.normal;
+      const double expectedMobility = impulse.dot(pointInertia.ldlt().solve(impulse));
+      BOOST_REQUIRE_GT(expectedMobility, 0.);
+      const double expectedBudget = 0.03 / 0.5 + 140. / std::sqrt(75000.) * std::sqrt(expectedMobility) + 0.01;
+
+      defaultConstraint->setMeasurements({m});
+      directional->setMeasurements({m});
+      crb->setMeasurements({m});
+      BOOST_CHECK_SMALL((defaultConstraint->bounds() - directional->bounds()).norm(), 1e-12);
+      BOOST_CHECK_SMALL((directional->rows() - crb->rows()).norm(), 1e-12);
+      BOOST_CHECK_SMALL(crb->rowData().front().robotSpeedBudget - expectedBudget, 1e-10);
+      differentBudgets |= std::abs(directional->rowData().front().robotSpeedBudget - expectedBudget) > 1e-6;
+
+      // Both mass formulations must enforce their computed budget through TVM.
+      for(const auto & constraint : {directional, crb})
+      {
+        solver.addConstraintSet(*constraint);
+        const Eigen::VectorXd direction = constraint->rows().row(0).transpose();
+        BOOST_REQUIRE_GT(direction.squaredNorm(), 1e-14);
+        const Eigen::VectorXd target = direction * ((constraint->bounds()[0] + 0.05) / direction.squaredNorm());
+        const auto acceleration = robot.tvmRobot().alphaD();
+        auto objective = solver.problem().add(acceleration == target,
+            {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
+        BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
+        BOOST_CHECK_SMALL(constraint->rows().row(0).dot(acceleration->value()) - constraint->bounds()[0], 1e-6);
+        solver.problem().remove(*objective);
+        solver.removeConstraintSet(*constraint);
+      }
+    }
+  }
+  BOOST_CHECK(differentBudgets);
+
+  const Eigen::VectorXd publishedBounds = crb->bounds();
+  m.normal.setZero();
+  BOOST_CHECK_THROW(crb->setMeasurements({m}), std::domain_error);
+  BOOST_CHECK_SMALL((crb->bounds() - publishedBounds).norm(), 1e-12);
 }
