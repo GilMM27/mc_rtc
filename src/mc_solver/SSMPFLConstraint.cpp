@@ -11,7 +11,7 @@
 #include <mc_rtc/logging.h>
 #include <mc_tvm/SSMPFLVelocityDamperFunction.h>
 
-#include <tvm/task_dynamics/None.h>
+#include <tvm/task_dynamics/FeedForward.h>
 
 #include <algorithm>
 #include <cmath>
@@ -27,14 +27,16 @@ SSMPFLConstraint::SSMPFLConstraint(const mc_rbdyn::Robot & robot,
                                    std::map<std::string, RegionParameters> regions,
                                    double stoppingTime,
                                    double minMobility,
-                                   double minMassEigenvalue)
+                                   double minMassEigenvalue,
+                                   std::optional<double> alpha)
 : robot_(robot), function_(std::make_shared<mc_tvm::SSMPFLVelocityDamperFunction>(robot,
-                                                     std::move(links),
-                                                     dt,
-                                                     std::move(regions),
-                                                     stoppingTime,
-                                                     minMobility,
-                                                     minMassEigenvalue)),
+                                                                                  std::move(links),
+                                                                                  dt,
+                                                                                  std::move(regions),
+                                                                                  stoppingTime,
+                                                                                  minMobility,
+                                                                                  minMassEigenvalue,
+                                                                                  alpha)),
   monitored_(function_->pairs().size(), false), monitorRobotPoints_(function_->pairs().size(), Eigen::Vector3d::Zero()),
   monitorHumanPoints_(function_->pairs().size(), Eigen::Vector3d::Zero())
 {
@@ -164,7 +166,7 @@ std::vector<SSMPFLConstraint::ConvexMeasurement> SSMPFLConstraint::measureConvex
     }
     // Penetration witnesses reverse order. Keep the approach direction consistent.
     measurement.normal = separation / std::copysign(witnessDistance, measurement.distance);
-    // Overlap has zero clearance for the position-level SSM speed budget.
+    // Overlap has zero clearance for the SSM speed budget.
     measurement.distance = std::max(0., measurement.distance);
     measurement.robotPointBodyLocal = localPoint(robot_, measurement.robotBody, measurement.robotPointWorld);
     measurement.witnessesValid = true;
@@ -192,7 +194,11 @@ void SSMPFLConstraint::addToSolverImpl(QPSolver & solver)
   auto & problem = TVMQPSolver::from_solver(solver).problem();
   gui_ = solver.gui();
   logger_ = solver.logger();
-  task_ = problem.add(function_ <= 0., tvm::task_dynamics::None{}, {tvm::requirements::PriorityLevel(0)});
+  using Function = mc_tvm::SSMPFLVelocityDamperFunction;
+  using Dynamics = tvm::task_dynamics::FeedForwardP;
+  // First-order TVM dynamics add the feedforward signal to -alpha * (approach - budget).
+  Dynamics dynamics(function_, &Function::negativeDrift, Function::Output::Value, function_->alpha());
+  task_ = problem.add(function_ <= 0., dynamics, {tvm::requirements::PriorityLevel(0)});
   addPairDiagnostics(solver);
 }
 
@@ -308,7 +314,7 @@ static auto registered = mc_solver::ConstraintSetLoader::register_load_function(
       }
       return std::make_shared<mc_solver::SSMPFLConstraint>(solver.robot(robotIndex), links, solver.dt(),
                                                            std::move(regions), stoppingTime, minMobility,
-                                                           minMassEigenvalue);
+                                                           minMassEigenvalue, config("Alpha", 1. / solver.dt()));
     });
 
 } // namespace

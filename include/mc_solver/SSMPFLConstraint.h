@@ -13,8 +13,9 @@ namespace mc_solver
 /** TVM SSM + PFL speed constraint with a fixed number of region/link pairs.
  *
  * With h = speedBudget - Jn*qdot, Eqs. (7)-(8) of Safe Execution of RL Policies
- * give h_dot + h/dt >= 0 for a frozen budget. The resulting hard inequality
- * dt*Jn*qddot <= h - dt*jacobianDrift has units of m/s. The local
+ * give h_dot + alpha*h >= 0 for a frozen budget. The resulting hard inequality
+ * Jn*qddot <= alpha*h - jacobianDrift uses alpha in 1/s (default 1/dt).
+ * rows() and bounds() scale this inequality by dt. The local
  * model holds the measured witness, normal and human velocity fixed during a
  * controller step. A moving human can reduce the robot approach budget to zero.
  * This directional model does not bound tangential point velocity or contact
@@ -32,7 +33,8 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
                    std::map<std::string, RegionParameters> regions,
                    double stoppingTime,
                    double minMobility = 1e-12,
-                   double minMassEigenvalue = 1e-9);
+                   double minMassEigenvalue = 1e-9,
+                   std::optional<double> alpha = std::nullopt);
 
   /** Validate and replace a complete batch atomically.
    * An exception leaves the previous batch active. The caller must clear the

@@ -136,6 +136,18 @@ Regions:
   BOOST_CHECK_EQUAL(solver.problem().tasks().size(), originalTasks + 1);
   solver.removeConstraintSet(*legacy);
   config.remove("Weight");
+  config.add("Alpha", 50.);
+  auto tuned = mc_solver::ConstraintSetLoader::load<mc_solver::SSMPFLConstraint>(solver, config);
+  tuned->setMeasurements({measurement, other});
+  const auto & sample = tuned->rowData().front();
+  BOOST_CHECK_SMALL(tuned->bounds()[0] - solver.dt() * (50. * (sample.robotSpeedBudget - sample.robotApproach)
+                                                        - sample.jacobianDrift), 1e-12);
+  for(double invalid : {0., -1., std::numeric_limits<double>::infinity()})
+  {
+    config.add("Alpha", invalid);
+    BOOST_CHECK_THROW(mc_solver::ConstraintSetLoader::load(solver, config), std::invalid_argument);
+  }
+  config.remove("Alpha");
   mc_solver::TasksQPSolver tasksSolver(robots, 0.005);
   BOOST_CHECK_THROW(mc_solver::ConstraintSetLoader::load(tasksSolver, config), std::runtime_error);
 }
@@ -238,8 +250,10 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
     for(auto & joint : solver.robot().alpha()) if(joint.size() == 1) joint[0] = 0.03;
     solver.robot().forwardKinematics();
     solver.robot().forwardVelocity();
+    const std::optional<double> alpha = position == 0. ? std::nullopt : std::optional<double>{50.};
     mc_solver::SSMPFLConstraint constraint(solver.robot(), {"wrist"}, 0.005,
-        {{"hand", {140, 75000, 0.05}}}, 0.5);
+        {{"hand", {140, 75000, 0.05}}}, 0.5, 1e-12, 1e-9, alpha);
+    double maxDrift = 0.;
     solver.addConstraintSet(constraint);
     const auto taskCount = solver.problem().tasks().size();
     mc_solver::SSMPFLConstraint::Measurement m;
@@ -260,10 +274,17 @@ BOOST_AUTO_TEST_CASE(TestSSMPFLGeometryChangesAndZeroMobility)
       auto objective = solver.problem().add(acceleration == target,
           {tvm::requirements::PriorityLevel(1), tvm::requirements::Weight(1.0)});
       BOOST_REQUIRE(solver.run(mc_solver::FeedbackType::None));
-      BOOST_CHECK_LE(row.row(0).dot(acceleration->value()) - bound[0], 1e-7);
+      // The objective violates the single row, so the optimum must lie on the barrier.
+      const auto & sample = constraint.rowData().front();
+      maxDrift = std::max(maxDrift, std::abs(sample.jacobianDrift));
+      const double expected = alpha.value_or(1. / solver.dt()) * (sample.robotSpeedBudget - sample.robotApproach)
+                              - sample.jacobianDrift;
+      BOOST_CHECK_SMALL(sample.directionalJacobian.dot(acceleration->value()) - expected, 1e-6);
+      BOOST_CHECK_SMALL(bound[0] - solver.dt() * expected, 1e-12);
       solver.problem().remove(*objective);
       BOOST_CHECK_EQUAL(solver.problem().tasks().size(), taskCount);
     }
+    BOOST_CHECK_GT(maxDrift, 1e-5);
     solver.removeConstraintSet(constraint);
   }
   auto robots = mc_rbdyn::loadRobotAndEnv(*rm, *em);
