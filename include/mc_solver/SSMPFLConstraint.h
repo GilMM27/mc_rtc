@@ -51,6 +51,8 @@ struct MC_SOLVER_DLLAPI SSMPFLConstraint : public ConstraintSet
 
   /** Cache SCH pairs for the configured links and the human's named region convexes. */
   void configureConvexPairs(const mc_rbdyn::Robot & human);
+  void configureConvexPairs(const mc_rbdyn::Robot & human,
+                            const std::map<std::string, std::vector<std::string>> & regionConvexes);
   /** Measure the current geometry. Valid overlap uses zero clearance. */
   std::vector<ConvexMeasurement> measureConvexPairs(bool useHumanVelocity);
   /** Deactivate all fixed pair rows as 0 <= 0. */
