@@ -67,6 +67,7 @@ struct SSMPFLConstraint::ConvexGeometry
   struct Candidate
   {
     std::string robotBody;
+    std::string humanBody;
     std::unique_ptr<sch::CD_Pair> query;
   };
 
@@ -75,6 +76,12 @@ struct SSMPFLConstraint::ConvexGeometry
 };
 
 void SSMPFLConstraint::configureConvexPairs(const mc_rbdyn::Robot & human)
+{
+  configureConvexPairs(human, {});
+}
+
+void SSMPFLConstraint::configureConvexPairs(
+    const mc_rbdyn::Robot & human, const std::map<std::string, std::vector<std::string>> & regionConvexes)
 {
   std::map<std::string, std::vector<std::string>> linkGeometry;
   for(const auto & pair : pairs()) { linkGeometry.try_emplace(pair.second); }
@@ -101,14 +108,20 @@ void SSMPFLConstraint::configureConvexPairs(const mc_rbdyn::Robot & human)
   geometry->candidates.reserve(pairs().size());
   for(const auto & [region, link] : pairs())
   {
-    const auto & humanConvex = human.convex(region);
+    const auto humanNames = regionConvexes.empty() ? std::vector<std::string>{region} : regionConvexes.at(region);
+    if(humanNames.empty()) { throw std::invalid_argument("No human collision convex for region " + region); }
     const auto & names = linkGeometry.at(link);
     if(names.empty()) { throw std::invalid_argument("No collision convex for link " + link); }
     auto & candidates = geometry->candidates.emplace_back();
     for(const auto & name : names)
     {
       const auto & convex = robot_.convex(name);
-      candidates.push_back({convex.first, std::make_unique<sch::CD_Pair>(convex.second.get(), humanConvex.second.get())});
+      for(const auto & humanName : humanNames)
+      {
+        const auto & humanConvex = human.convex(humanName);
+        candidates.push_back({convex.first, humanConvex.first,
+                              std::make_unique<sch::CD_Pair>(convex.second.get(), humanConvex.second.get())});
+      }
     }
   }
   convexGeometry_ = std::move(geometry);
@@ -143,6 +156,7 @@ std::vector<SSMPFLConstraint::ConvexMeasurement> SSMPFLConstraint::measureConvex
     measurement.region = region;
     measurement.link = link;
     measurement.distance = std::numeric_limits<double>::infinity();
+    const std::string * humanBody = nullptr;
     for(const auto & candidate : convexGeometry_->candidates[i])
     {
       Eigen::Vector3d robotPoint, humanPoint;
@@ -156,6 +170,7 @@ std::vector<SSMPFLConstraint::ConvexMeasurement> SSMPFLConstraint::measureConvex
       {
         measurement.distance = distance;
         measurement.robotBody = candidate.robotBody;
+        humanBody = &candidate.humanBody;
         measurement.robotPointWorld = robotPoint;
         measurement.humanPointWorld = humanPoint;
       }
@@ -174,7 +189,7 @@ std::vector<SSMPFLConstraint::ConvexMeasurement> SSMPFLConstraint::measureConvex
     measurement.witnessesValid = true;
     if(useHumanVelocity)
     {
-      const auto & body = human.convex(region).first;
+      const auto & body = *humanBody;
       rbd::Jacobian jacobian(human.mb(), body, localPoint(human, body, measurement.humanPointWorld));
       measurement.humanVelocity = jacobian.velocity(human.mb(), human.mbc()).linear();
     }
